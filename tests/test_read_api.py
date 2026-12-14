@@ -127,6 +127,38 @@ def test_a_close_failure_does_not_replace_the_blocks_exception(monkeypatch, capl
     assert "Closing the reader for target 'inbox' failed." in caplog.text
 
 
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, GeneratorExit, SystemExit])
+def test_a_base_exception_close_failure_does_not_replace_the_blocks_one(
+    monkeypatch, raised
+):
+    session = api.reader("inbox")
+
+    def broken_close():
+        raise SystemExit("close interrupted")
+
+    monkeypatch.setattr(session._client, "close", broken_close)
+
+    with pytest.raises(raised) as caught, session:
+        raise raised("from the block")
+
+    assert str(caught.value) == "from the block"
+
+
+def test_a_helper_closed_early_keeps_its_generator_exit(notion, monkeypatch):
+    page = notion.add_page()
+    notion.add_block(page["id"])
+    notion.add_block(page["id"])
+
+    def broken_close(self):
+        raise KeyboardInterrupt("close interrupted")
+
+    blocks = api.iter_block_children("inbox", page["id"])
+    next(blocks)
+    monkeypatch.setattr(api.NotionClient, "close", broken_close)
+
+    blocks.close()  # GeneratorExit is handled by close(); nothing escapes.
+
+
 def test_a_close_failure_is_raised_when_the_block_succeeded(monkeypatch):
     session = api.reader("inbox")
 

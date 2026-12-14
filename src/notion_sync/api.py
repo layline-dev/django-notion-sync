@@ -90,10 +90,12 @@ class Reader:
         if exc_type is None:
             self.close()
             return
-        # The block raised: a failure while closing must not replace it.
+        # The block raised: a failure while closing must not replace it, even
+        # a BaseException such as KeyboardInterrupt; the block's exception
+        # still propagates because this returns None.
         try:
             self.close()
-        except Exception:
+        except BaseException:
             logger.warning(
                 "Closing the reader for target %r failed.",
                 self.target.name,
