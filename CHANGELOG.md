@@ -19,7 +19,8 @@ Additive. Settings, calls and check IDs valid in 0.1.0 keep working.
   Notion reports more results without a cursor, they raise `NotionAPIError`
   instead of returning a partial list.
 - Module-level `iter_block_children`, `iter_property_items` and
-  `query_pages`, each through a one-off reader.
+  `query_pages`, each a generator with a one-off reader that opens when
+  iteration starts.
 - `notion_sync.blocks.Block` (`id`, `type`, `has_children`, `raw`).
 - `Page.raw_properties`: the page's `properties` JSON as Notion returned it,
   keeping rich-text annotations, links and file expiry times.
@@ -29,8 +30,8 @@ Additive. Settings, calls and check IDs valid in 0.1.0 keep working.
   date, otherwise backing off with full jitter capped at 30 seconds. A
   blocked integration is never retried.
 - `NotionReaderClosedError`, raised when a closed reader is used.
-- System check `notion_sync.E005`: a mapping uses a target configured
-  without a `DATA_SOURCE_ID`.
+- System check warning `notion_sync.W003`: a mapping uses a target
+  configured without a `DATA_SOURCE_ID`.
 
 ### Changed
 
@@ -40,7 +41,8 @@ Additive. Settings, calls and check IDs valid in 0.1.0 keep working.
   naming the target. Queued writes raise it when queued, not when sent. A
   `DATA_SOURCE_ID` that is present but blank (usually an unset environment
   variable) still gives warning `W001`, as before.
-- `Retry-After` given as an HTTP date is now read; it was ignored before.
+- `Retry-After` given as an HTTP date is now read; it was ignored before. A
+  value that is not a finite number of seconds is ignored.
 
 ## [0.1.0] - 2026-11-25
 

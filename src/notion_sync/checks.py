@@ -100,18 +100,20 @@ def check_mappings(**kwargs: object) -> list[CheckMessage]:
     ]
     for mapping in registered():
         raw = settings.targets.get(mapping.target)
-        # A present but empty value (None or blank) is an unset environment
-        # variable and is W001, as in 0.1.0; E005 is for a target configured
-        # without a data source at all.
+        # A warning, not an error: 0.1.0 only warned (W001) about a target
+        # without a data source, and an error would stop runserver and
+        # migrate after an upgrade. A present but empty value (None or blank)
+        # is an unset environment variable and is still W001.
         if isinstance(raw, dict) and "DATA_SOURCE_ID" not in raw:
             messages.append(
-                Error(
+                Warning(
                     f"{type(mapping).__name__} uses target {mapping.target!r}, "
-                    "which has no DATA_SOURCE_ID. Mappings need one.",
+                    "which has no DATA_SOURCE_ID. Syncing this model fails "
+                    "until it has one.",
                     hint="Add DATA_SOURCE_ID to the target, or map the model "
                     "to a target that has one.",
                     obj=mapping.model,
-                    id="notion_sync.E005",
+                    id="notion_sync.W003",
                 )
             )
     return messages

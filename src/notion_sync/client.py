@@ -6,6 +6,7 @@ retryable, fatal or uncertain.
 """
 
 import logging
+import math
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -51,7 +52,7 @@ def retry_after_seconds(error):
             seconds = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
         except (TypeError, ValueError):
             return None
-    return seconds if seconds >= 0 else None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def ambiguous_error(message, *, write, **details):

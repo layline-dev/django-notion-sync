@@ -104,6 +104,10 @@ class FakeNotion:
         # (page ID, property ID): a list (paginated) or a single item.
         self.children = {}
         self.property_items = {}
+        # Opaque pagination cursors issued, in order, and the offsets behind
+        # them.
+        self.issued_cursors = []
+        self._cursors = {}
 
     # --- Test controls ---
 
@@ -259,18 +263,14 @@ class FakeNotion:
                 key=lambda page: _instant(page[sort["timestamp"]]),
                 reverse=sort.get("direction") == "descending",
             )
-        start = int(body.get("start_cursor") or 0)
-        size = body.get("page_size", 100)
-        chunk = results[start : start + size]
-        more = start + size < len(results)
         return httpx.Response(
             200,
-            json={
-                "object": "list",
-                "results": chunk,
-                "has_more": more,
-                "next_cursor": str(start + size) if more else None,
-            },
+            json=self._paginate(
+                request,
+                results,
+                start_cursor=body.get("start_cursor"),
+                page_size=body.get("page_size"),
+            ),
         )
 
     def add_block(self, parent_id, kind="paragraph", *, has_children=False):
@@ -285,17 +285,30 @@ class FakeNotion:
         self.children.setdefault(parent_id, []).append(block)
         return block
 
-    @staticmethod
-    def _paginate(request, items):
-        start = int(request.url.params.get("start_cursor") or 0)
-        size = int(request.url.params.get("page_size") or 100)
+    def _paginate(self, request, items, *, start_cursor=None, page_size=None):
+        """One page of `items`, with an opaque cursor as Notion sends.
+
+        The cursor maps to an offset only inside the fake, so a client that
+        does anything with it other than send it back unchanged fails.
+        """
+        if start_cursor is None:
+            start_cursor = request.url.params.get("start_cursor")
+        if page_size is None:
+            page_size = request.url.params.get("page_size")
+        start = self._cursors[start_cursor] if start_cursor else 0
+        size = int(page_size or 100)
         chunk = items[start : start + size]
         more = start + size < len(items)
+        cursor = None
+        if more:
+            cursor = f"cur_{uuid.uuid4().hex}"
+            self._cursors[cursor] = start + size
+            self.issued_cursors.append(cursor)
         return {
             "object": "list",
             "results": chunk,
             "has_more": more,
-            "next_cursor": str(start + size) if more else None,
+            "next_cursor": cursor,
         }
 
     def _list_children(self, request, block):

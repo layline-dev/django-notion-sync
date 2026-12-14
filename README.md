@@ -120,9 +120,9 @@ The package also adds Django system checks, which run with `manage.py check`,
 | `notion_sync.E002` | A target is invalid: not a dict, an unknown key, or a value of the wrong type. |
 | `notion_sync.E003` | A mapping's `target` is not in `TARGETS`. |
 | `notion_sync.E004` | `DISPATCH` is `"celery"`, but Celery is not installed. |
-| `notion_sync.E005` | A mapping uses a target configured without a `DATA_SOURCE_ID`. Mappings need one. |
 | `notion_sync.W001` | A target has no `TOKEN`, or has a `DATA_SOURCE_ID` key whose value is empty. It is a warning, not an error, so a build or CI job without the environment variables still runs. |
 | `notion_sync.W002` | `notion_sync.urls` is installed, but the default cache is `LocMemCache` or `DummyCache`. The webhook handshake token and the IDs of events already seen must be shared by every process. |
+| `notion_sync.W003` | A mapping uses a target configured without a `DATA_SOURCE_ID`. Syncing that model fails until the target has one. |
 
 A single-process development server can silence W002 with
 `SILENCED_SYSTEM_CHECKS = ["notion_sync.W002"]`. Without
@@ -252,8 +252,10 @@ with reader("content") as session:
   them. A property that is not paginated yields one item.
 
 `iter_block_children`, `query_pages` and `iter_property_items` also exist as
-functions in `notion_sync.api` that take the target name first and open a
-one-off session. Calls made that way are not paced against each other.
+functions in `notion_sync.api` that take the target name first and return a
+generator with its own one-off session. The session opens when iteration
+starts and closes when the generator finishes; if you stop early, call the
+generator's `close()`. Calls made this way are not paced against each other.
 
 ### Read sessions, retries and pacing
 
@@ -268,7 +270,8 @@ that long between two of its requests; Notion's documented average is three
 requests a second, so `0.35` keeps one session under it.
 
 A session is closed when its `with` block ends, including when the block
-raises; the exception is not suppressed. Closing again does nothing, and a call
+raises; the exception is not suppressed, even if closing also fails (that
+failure is logged instead). Closing again does nothing, and a call
 on a closed session raises `NotionReaderClosedError`. A session is not safe to
 share between threads; give each thread its own.
 

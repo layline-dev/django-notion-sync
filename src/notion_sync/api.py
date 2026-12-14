@@ -8,9 +8,10 @@ retries and pacing set by `MAX_READ_ATTEMPTS` and
 `MIN_REQUEST_INTERVAL_SECONDS`.
 """
 
+import logging
 import random
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from functools import partial
 from types import TracebackType
 from typing import Any
@@ -48,6 +49,8 @@ __all__ = [
 # The longest wait between two read attempts when Notion sends no Retry-After.
 MAX_BACKOFF_SECONDS = 30.0
 
+logger = logging.getLogger(__name__)
+
 # Seams for tests, so retries and pacing run without real sleeps.
 _sleep: Callable[[float], None] = time.sleep
 _monotonic: Callable[[], float] = time.monotonic
@@ -84,7 +87,18 @@ class Reader:
         traceback: TracebackType | None,
     ) -> None:
         # Returning None never suppresses an exception raised in the block.
-        self.close()
+        if exc_type is None:
+            self.close()
+            return
+        # The block raised: a failure while closing must not replace it.
+        try:
+            self.close()
+        except Exception:
+            logger.warning(
+                "Closing the reader for target %r failed.",
+                self.target.name,
+                exc_info=True,
+            )
 
     def close(self) -> None:
         """Close the client. Closing again does nothing."""
@@ -238,11 +252,15 @@ def reader(target: str) -> Reader:
     return Reader(get_target(target))
 
 
-def _one_off(target: str, read: Callable[[Reader], Iterator[Any]]) -> Iterator[Any]:
-    session = reader(target)
+def _one_off(
+    target: str, read: Callable[[Reader], Iterator[Any]]
+) -> Generator[Any, None, None]:
+    # Check the target now, but open the client only when iteration starts,
+    # so an iterator that is never used holds nothing.
+    config = get_target(target)
 
-    def items() -> Iterator[Any]:
-        with session:
+    def items() -> Generator[Any, None, None]:
+        with Reader(config) as session:
             yield from read(session)
 
     return items()
@@ -250,7 +268,7 @@ def _one_off(target: str, read: Callable[[Reader], Iterator[Any]]) -> Iterator[A
 
 def iter_block_children(
     target: str, block_id: str, *, page_size: int = 100
-) -> Iterator[Block]:
+) -> Generator[Block, None, None]:
     """Yield a block's children through a one-off reader.
 
     Calls made this way are not paced against each other; use `reader()` for
@@ -264,7 +282,7 @@ def iter_block_children(
 
 def iter_property_items(
     target: str, page_id: str, property_id: str
-) -> Iterator[dict[str, Any]]:
+) -> Generator[dict[str, Any], None, None]:
     """Yield one property's full value through a one-off reader."""
     return _one_off(
         target, lambda session: session.iter_property_items(page_id, property_id)
@@ -277,7 +295,7 @@ def query_pages(
     filter: dict[str, Any] | None = None,
     sorts: list[dict[str, Any]] | None = None,
     data_source_id: str | None = None,
-) -> Iterator[Page]:
+) -> Generator[Page, None, None]:
     """Yield every page of a data source query through a one-off reader."""
     return _one_off(
         target,

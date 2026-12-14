@@ -1,6 +1,7 @@
 """The 0.2.0 read API: read sessions, block and property reads, queries,
 read retries and pacing, and targets without a data source."""
 
+import json
 import math
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -112,6 +113,32 @@ def test_an_exception_in_the_block_propagates_and_closes_the_client(monkeypatch)
     assert closed == [True]
 
 
+def test_a_close_failure_does_not_replace_the_blocks_exception(monkeypatch, caplog):
+    session = api.reader("inbox")
+
+    def broken_close():
+        raise OSError("transport cleanup failed")
+
+    monkeypatch.setattr(session._client, "close", broken_close)
+
+    with pytest.raises(KeyError), session:
+        raise KeyError("boom")
+
+    assert "Closing the reader for target 'inbox' failed." in caplog.text
+
+
+def test_a_close_failure_is_raised_when_the_block_succeeded(monkeypatch):
+    session = api.reader("inbox")
+
+    def broken_close():
+        raise OSError("transport cleanup failed")
+
+    monkeypatch.setattr(session._client, "close", broken_close)
+
+    with pytest.raises(OSError, match="cleanup"), session:
+        pass
+
+
 def test_closing_twice_closes_the_client_once(monkeypatch):
     closed = []
     session = api.reader("inbox")
@@ -166,10 +193,10 @@ def test_block_children_follow_every_cursor(notion):
     requests = notion.find("GET", "/children")
     assert len(requests) == 3
     assert all(request.url.params["page_size"] == "2" for request in requests)
+    # Each follow-up sends exactly the opaque cursor the previous page returned.
     assert [request.url.params.get("start_cursor") for request in requests] == [
         None,
-        "2",
-        "4",
+        *notion.issued_cursors,
     ]
 
 
@@ -207,7 +234,11 @@ def test_property_items_follow_every_cursor(notion):
         read = list(session.iter_property_items(page["id"], "rel"))
 
     assert read == items
-    assert notion.count("GET", "/properties/rel") == 2
+    requests = notion.find("GET", "/properties/rel")
+    assert [request.url.params.get("start_cursor") for request in requests] == [
+        None,
+        *notion.issued_cursors,
+    ]
 
 
 def test_a_single_property_item_is_yielded_once(notion):
@@ -242,7 +273,9 @@ def test_query_reads_every_page(notion):
         found = list(session.query_pages())
 
     assert len(found) == 130
-    assert notion.count("POST", "/data_sources/ds-inbox/query") == 2
+    requests = notion.find("POST", "/data_sources/ds-inbox/query")
+    sent = [json.loads(request.content).get("start_cursor") for request in requests]
+    assert sent == [None, *notion.issued_cursors]
 
 
 def test_the_query_override_reaches_every_request(notion):
@@ -323,6 +356,45 @@ def test_module_level_helpers_check_the_target_before_iterating():
         api.query_pages("nope")
     with pytest.raises(ImproperlyConfigured):
         api.iter_property_items("nope", "p1", "x")
+
+
+def test_a_helper_iterator_opens_no_client_until_iterated(notion, monkeypatch):
+    opened = []
+    real_init = api.Reader.__init__
+
+    def counting_init(self, target):
+        opened.append(target.name)
+        real_init(self, target)
+
+    monkeypatch.setattr(api.Reader, "__init__", counting_init)
+    page = notion.add_page()
+    notion.add_block(page["id"])
+
+    unused = api.iter_block_children("inbox", page["id"])
+    assert opened == []
+
+    assert len(list(unused)) == 1
+    assert opened == ["inbox"]
+
+
+def test_a_helper_iterator_closes_its_client_when_closed_early(notion, monkeypatch):
+    closed = []
+    real_close = api.Reader.close
+
+    def counting_close(self):
+        closed.append(True)
+        real_close(self)
+
+    monkeypatch.setattr(api.Reader, "close", counting_close)
+    page = notion.add_page()
+    notion.add_block(page["id"])
+    notion.add_block(page["id"])
+
+    blocks = api.iter_block_children("inbox", page["id"])
+    next(blocks)
+    blocks.close()
+
+    assert closed == [True]
 
 
 # --- Retries ------------------------------------------------------------------
@@ -438,6 +510,83 @@ def test_iterators_retry_each_request(notion, settings, waits):
     assert notion.count("GET", "/children") == 2
 
 
+def _read_one_of_each(notion):
+    page = notion.add_page()
+    notion.add_block(page["id"])
+    notion.property_items[(page["id"], "num")] = {"object": "property_item"}
+    return {
+        "blocks": ("GET", "/children", lambda s: s.iter_block_children(page["id"])),
+        "property_items": (
+            "GET",
+            "/properties/num",
+            lambda s: s.iter_property_items(page["id"], "num"),
+        ),
+        "query": ("POST", "/query", lambda s: s.query_pages()),
+    }
+
+
+@pytest.mark.parametrize("kind", ["blocks", "property_items", "query"])
+def test_every_iterator_goes_through_the_retry_path(notion, settings, waits, kind):
+    with_settings(settings, MAX_READ_ATTEMPTS=2)
+    method, path, read = _read_one_of_each(notion)[kind]
+    notion.fail_next(method, path, error_response(503, "service_unavailable"))
+
+    with api.reader("inbox") as session:
+        assert len(list(read(session))) == 1
+
+    assert notion.count(method, path) == 2
+    assert waits == [0.5]
+
+
+@pytest.mark.parametrize("kind", ["blocks", "property_items", "query"])
+def test_every_iterator_is_paced(notion, settings, waits, kind):
+    with_settings(settings, MIN_REQUEST_INTERVAL_SECONDS=0.35)
+    raw = notion.add_page()
+    _method, _path, read = _read_one_of_each(notion)[kind]
+
+    with api.reader("inbox") as session:
+        session.get_page(raw["id"])
+        list(read(session))
+
+    assert waits == [0.35]
+
+
+def test_a_rate_limit_with_an_http_date_waits_that_long(notion, settings, waits):
+    with_settings(settings, MAX_READ_ATTEMPTS=2)
+    raw = notion.add_page()
+    later = datetime.now(UTC) + timedelta(seconds=20)
+    notion.fail_next(
+        "GET",
+        "/pages/",
+        error_response(
+            429,
+            "rate_limited",
+            headers={"Retry-After": format_datetime(later, usegmt=True)},
+        ),
+    )
+
+    with api.reader("inbox") as session:
+        session.get_page(raw["id"])
+
+    [waited] = waits
+    assert 15 < waited <= 20
+
+
+def test_an_infinite_retry_after_falls_back_to_backoff(notion, settings, waits):
+    with_settings(settings, MAX_READ_ATTEMPTS=2)
+    raw = notion.add_page()
+    notion.fail_next(
+        "GET",
+        "/pages/",
+        error_response(429, "rate_limited", headers={"Retry-After": "inf"}),
+    )
+
+    with api.reader("inbox") as session:
+        session.get_page(raw["id"])
+
+    assert waits == [0.5]
+
+
 class _Headers:
     def __init__(self, value):
         self.headers = {"retry-after": value}
@@ -454,7 +603,13 @@ def test_retry_after_accepts_an_http_date():
 
 @pytest.mark.parametrize(
     "value",
-    ["soon", format_datetime(datetime(2000, 1, 1, tzinfo=UTC), usegmt=True), "-3"],
+    [
+        "soon",
+        format_datetime(datetime(2000, 1, 1, tzinfo=UTC), usegmt=True),
+        "-3",
+        "inf",
+        "nan",
+    ],
 )
 def test_unusable_retry_after_values_are_ignored(value):
     assert retry_after_seconds(_Headers(value)) is None
