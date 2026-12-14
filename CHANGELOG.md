@@ -6,6 +6,44 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - Unreleased
+
+Additive. Settings, calls and check IDs valid in 0.1.0 keep working.
+
+### Added
+
+- Read sessions: `notion_sync.api.reader(target)` returns a `Reader`, a
+  context manager that reads through one client. `Reader.get_page`,
+  `iter_block_children` (with `page_size`), `iter_property_items` and
+  `query_pages` (with an optional `data_source_id`) follow every cursor. If
+  Notion reports more results without a cursor, they raise `NotionAPIError`
+  instead of returning a partial list.
+- Module-level `iter_block_children`, `iter_property_items` and
+  `query_pages`, each a generator with a one-off reader that opens when
+  iteration starts.
+- `notion_sync.blocks.Block` (`id`, `type`, `has_children`, `raw`).
+- `Page.raw_properties`: the page's `properties` JSON as Notion returned it,
+  keeping rich-text annotations, links and file expiry times.
+- Read retries and pacing: `MAX_READ_ATTEMPTS` (default `1`, no retry) and
+  `MIN_REQUEST_INTERVAL_SECONDS` (default `0`). Reader calls retry retryable
+  and rate-limited reads, honouring `Retry-After` in seconds or as an HTTP
+  date, otherwise backing off with full jitter capped at 30 seconds. A
+  blocked integration is never retried.
+- `NotionReaderClosedError`, raised when a closed reader is used.
+- System check warning `notion_sync.W003`: a mapping uses a target
+  configured without a `DATA_SOURCE_ID`.
+
+### Changed
+
+- A target's `DATA_SOURCE_ID` is optional. Reads by page or block ID and
+  archiving work without one. Creating, upserting, updating properties,
+  queuing those writes, querying and mappings raise `ImproperlyConfigured`
+  naming the target. Queued writes raise it when queued, not when sent. A
+  `DATA_SOURCE_ID` that is present but blank (usually an unset environment
+  variable) still gives warning `W001`, as before.
+- `Retry-After` given as an HTTP date is now read; it was ignored before. A
+  value that is not a finite number of seconds is ignored.
+
 ## [0.1.0] - 2026-11-25
 
 First public release.
@@ -57,5 +95,6 @@ First public release.
 - A documented public API and deprecation policy in the README. Each public
   module defines `__all__`.
 
-[Unreleased]: https://github.com/layline-dev/django-notion-sync/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/layline-dev/django-notion-sync/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/layline-dev/django-notion-sync/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/layline-dev/django-notion-sync/releases/tag/v0.1.0

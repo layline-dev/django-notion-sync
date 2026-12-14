@@ -6,6 +6,9 @@ retryable, fatal or uncertain.
 """
 
 import logging
+import math
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -16,7 +19,7 @@ from notion_client.errors import (
     RequestTimeoutError,
 )
 
-from notion_sync.conf import get_settings
+from notion_sync.conf import get_settings, require_data_source
 from notion_sync.exceptions import (
     NotionAPIError,
     NotionFatalError,
@@ -45,8 +48,11 @@ def retry_after_seconds(error):
     try:
         seconds = float(value)
     except (TypeError, ValueError):
-        return None
-    return seconds if seconds >= 0 else None
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
+        except (TypeError, ValueError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def ambiguous_error(message, *, write, **details):
@@ -155,7 +161,7 @@ class NotionClient:
             write=True,
             parent={
                 "type": "data_source_id",
-                "data_source_id": self.target.data_source_id,
+                "data_source_id": require_data_source(self.target),
             },
             properties=properties,
         )
@@ -172,11 +178,23 @@ class NotionClient:
         return self._call(self._sdk.pages.retrieve, page_id)
 
     def retrieve_data_source(self):
-        return self._call(self._sdk.data_sources.retrieve, self.target.data_source_id)
+        return self._call(
+            self._sdk.data_sources.retrieve, require_data_source(self.target)
+        )
 
     def query_data_source(
-        self, *, filter=None, sorts=None, page_size=None, start_cursor=None
+        self,
+        data_source_id,
+        *,
+        filter=None,
+        sorts=None,
+        page_size=None,
+        start_cursor=None,
     ):
+        """Query a data source. The ID is passed in, so a caller can query one
+        other than the target's own."""
+        if not data_source_id:
+            raise ValueError("query_data_source needs a data source ID.")
         body = {}
         if filter is not None:
             body["filter"] = filter
@@ -186,8 +204,22 @@ class NotionClient:
             body["page_size"] = page_size
         if start_cursor is not None:
             body["start_cursor"] = start_cursor
+        return self._call(self._sdk.data_sources.query, data_source_id, **body)
+
+    def list_block_children(self, block_id, *, page_size=None, start_cursor=None):
+        query = {}
+        if page_size is not None:
+            query["page_size"] = page_size
+        if start_cursor is not None:
+            query["start_cursor"] = start_cursor
+        return self._call(self._sdk.blocks.children.list, block_id, **query)
+
+    def retrieve_property_item(self, page_id, property_id, *, start_cursor=None):
+        query = {}
+        if start_cursor is not None:
+            query["start_cursor"] = start_cursor
         return self._call(
-            self._sdk.data_sources.query, self.target.data_source_id, **body
+            self._sdk.pages.properties.retrieve, page_id, property_id, **query
         )
 
     # A repeated upload only leaves an unattached file that Notion expires,

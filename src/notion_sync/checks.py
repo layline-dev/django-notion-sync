@@ -56,6 +56,10 @@ def check_target(name: str, raw: object) -> list[CheckMessage]:
     messages: list[CheckMessage] = []
     if isinstance(raw, dict):
         unset = [key for key in REQUIRED_TARGET_KEYS if is_unset(raw.get(key))]
+        # DATA_SOURCE_ID is optional, but a key that is present and blank is
+        # an unset environment variable, as in 0.1.0.
+        if "DATA_SOURCE_ID" in raw and is_unset(raw["DATA_SOURCE_ID"]):
+            unset.append("DATA_SOURCE_ID")
         for key in unset:
             messages.append(
                 Warning(
@@ -82,7 +86,7 @@ def check_mappings(**kwargs: object) -> list[CheckMessage]:
     settings = valid_settings()
     if settings is None:
         return []
-    return [
+    messages: list[CheckMessage] = [
         Error(
             f"{type(mapping).__name__} uses target {mapping.target!r}, which is "
             "not in NOTION_SYNC['TARGETS'].",
@@ -94,6 +98,25 @@ def check_mappings(**kwargs: object) -> list[CheckMessage]:
         for mapping in registered()
         if mapping.target not in settings.targets
     ]
+    for mapping in registered():
+        raw = settings.targets.get(mapping.target)
+        # A warning, not an error: 0.1.0 only warned (W001) about a target
+        # without a data source, and an error would stop runserver and
+        # migrate after an upgrade. A present but empty value (None or blank)
+        # is an unset environment variable and is still W001.
+        if isinstance(raw, dict) and "DATA_SOURCE_ID" not in raw:
+            messages.append(
+                Warning(
+                    f"{type(mapping).__name__} uses target {mapping.target!r}, "
+                    "which has no DATA_SOURCE_ID. Syncing this model fails "
+                    "until it has one.",
+                    hint="Add DATA_SOURCE_ID to the target, or map the model "
+                    "to a target that has one.",
+                    obj=mapping.model,
+                    id="notion_sync.W003",
+                )
+            )
+    return messages
 
 
 def check_dispatch(**kwargs: object) -> list[CheckMessage]:

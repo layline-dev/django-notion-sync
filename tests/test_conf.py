@@ -98,7 +98,13 @@ def test_tokens_stay_out_of_reprs_and_errors(settings):
     assert "secret" not in repr(target)
 
     settings.NOTION_SYNC = {
-        "TARGETS": {"t": {"TOKEN": "tok-secret", "DATA_SOURCE_ID": ""}}
+        "TARGETS": {
+            "t": {
+                "TOKEN": "tok-secret",
+                "DATA_SOURCE_ID": "ds",
+                "EXTERNAL_ID_PROPERTY": "",
+            }
+        }
     }
     assert "tok-secret" not in repr(get_settings())
     with pytest.raises(ImproperlyConfigured) as raised:

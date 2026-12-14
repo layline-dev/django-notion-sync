@@ -25,7 +25,7 @@ from django.utils import timezone
 
 from notion_sync import pages
 from notion_sync.client import NotionClient
-from notion_sync.conf import get_settings, get_target
+from notion_sync.conf import get_settings, get_target, require_data_source
 from notion_sync.exceptions import NotionNotFoundError
 from notion_sync.mapping import NotionMapping, registered
 from notion_sync.signals import page_changed, page_trashed, send_safely
@@ -314,7 +314,9 @@ def process_page_event(target, event_type, page_id, client):
     except NotionNotFoundError:
         logger.info("Page %s from a %s event is not available.", page_id, event_type)
         return
-    if normalize_id(page.data_source_id) != normalize_id(target.data_source_id):
+    if not target.data_source_id or normalize_id(page.data_source_id) != normalize_id(
+        target.data_source_id
+    ):
         logger.info(
             "Page %s from a %s event is not in target %s's data source; ignored.",
             page.id,
@@ -344,6 +346,7 @@ def reconcile(target, *, since=None):
     returned by Notion's query, so trashes reach Django only through webhooks.
     """
     target = get_target(target)
+    data_source_id = require_data_source(target)
     query = {
         "sorts": [{"timestamp": "last_edited_time", "direction": "ascending"}],
         "page_size": QUERY_PAGE_SIZE,
@@ -359,7 +362,9 @@ def reconcile(target, *, since=None):
     with NotionClient(target) as client:
         cursor = None
         while True:
-            response = client.query_data_source(**query, start_cursor=cursor)
+            response = client.query_data_source(
+                data_source_id, **query, start_cursor=cursor
+            )
             for raw in response.get("results", []):
                 if raw.get("object") != "page":
                     continue

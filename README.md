@@ -76,6 +76,13 @@ A target is one data source plus the token that can write to it. You refer to
 it by name in every call. Keep tokens in the environment; the package never
 writes a token to the database, a log line or an exception message.
 
+`DATA_SOURCE_ID` is optional since 0.2.0. A target without one can read pages
+and blocks by ID (see [Reading page content](#reading-page-content)), query a
+data source named in the call, and archive pages. Creating, upserting and
+updating properties, queuing those writes, querying the target's own data
+source and mappings need it, and raise `ImproperlyConfigured` naming the
+target when it is missing.
+
 Optional settings, with their defaults:
 
 | Setting | Default | Meaning |
@@ -83,6 +90,8 @@ Optional settings, with their defaults:
 | `NOTION_VERSION` | `"2025-09-03"` | The `Notion-Version` header sent with every request. |
 | `TIMEOUT_SECONDS` | `30` | Timeout for each request to Notion. |
 | `MAX_ATTEMPTS` | `8` | Attempts before a queued write is marked failed. |
+| `MAX_READ_ATTEMPTS` | `1` | Attempts per read made through a [read session](#read-sessions-retries-and-pacing). `1` means no retry. |
+| `MIN_REQUEST_INTERVAL_SECONDS` | `0` | Least time between two requests of one read session, in seconds; a number such as `0.35`. `0` turns pacing off. |
 | `RETENTION_DAYS` | `7` | How long sent outbox rows and processed webhook events are kept before `notion_sync_prune` deletes them. |
 | `SCHEMA_CACHE_SECONDS` | `300` | How long a data source's schema stays in Django's cache. `0` turns the cache off. |
 | `SENDING_TIMEOUT_SECONDS` | `600` | After this long, a row still marked as sending is treated as interrupted. |
@@ -111,8 +120,9 @@ The package also adds Django system checks, which run with `manage.py check`,
 | `notion_sync.E002` | A target is invalid: not a dict, an unknown key, or a value of the wrong type. |
 | `notion_sync.E003` | A mapping's `target` is not in `TARGETS`. |
 | `notion_sync.E004` | `DISPATCH` is `"celery"`, but Celery is not installed. |
-| `notion_sync.W001` | A target has no `TOKEN` or `DATA_SOURCE_ID`. It is a warning, not an error, so a build or CI job without the environment variables still runs. |
+| `notion_sync.W001` | A target has no `TOKEN`, or has a `DATA_SOURCE_ID` key whose value is empty. It is a warning, not an error, so a build or CI job without the environment variables still runs. |
 | `notion_sync.W002` | `notion_sync.urls` is installed, but the default cache is `LocMemCache` or `DummyCache`. The webhook handshake token and the IDs of events already seen must be shared by every process. |
+| `notion_sync.W003` | A mapping uses a target configured without a `DATA_SOURCE_ID`. Syncing that model fails until the target has one. |
 
 A single-process development server can silence W002 with
 `SILENCED_SYSTEM_CHECKS = ["notion_sync.W002"]`. Without
@@ -151,7 +161,9 @@ page = get_page("inbox", page.id)  # values come back as plain Python
 ```
 
 A returned `Page` has `id`, `url`, `last_edited_time`, `properties`,
-`in_trash` and `data_source_id`.
+`in_trash`, `data_source_id` and `raw_properties`. `properties` holds plain
+Python values; `raw_properties` holds the same properties as Notion returned
+them, with rich-text annotations, links and file expiry times.
 
 These functions call Notion immediately and raise if it fails. They are not
 retried. To have failures retried, queue the write instead (see below).
@@ -206,6 +218,65 @@ With `EXTERNAL_ID_PROPERTY` set on the target, `create_page(...,
 external_id="ticket-42")` stores your ID on the page and `upsert_page` finds
 the page by it. Notion's search can lag a few seconds behind a write, so two
 upserts of a brand-new ID in quick succession can create two pages.
+
+## Reading page content
+
+Open a read session with `reader()` and read through it. Each call follows
+every cursor and returns everything; if Notion says there is more but sends no
+cursor, it raises `NotionAPIError` rather than return part of the results.
+
+```python
+from notion_sync.api import reader
+
+with reader("content") as session:
+    page = session.get_page(page_id)
+    for block in session.iter_block_children(page.id):
+        print(block.type, block.raw[block.type])
+        if block.has_children:
+            children = list(session.iter_block_children(block.id))
+    for page in session.query_pages(filter={...}, sorts=[...]):
+        ...
+    relation = list(session.iter_property_items(page.id, property_id))
+```
+
+- `iter_block_children(block_id, page_size=100)` yields `Block` objects (`id`,
+  `type`, `has_children`, and `raw`, the block JSON as Notion sent it). It
+  reads one level; call it again for a block whose `has_children` is true.
+  `page_size` is 1 to 100.
+- `query_pages(filter=None, sorts=None, data_source_id=None)` yields every
+  page of a data source query. It queries the target's data source unless
+  `data_source_id` names another one.
+- `iter_property_items(page_id, property_id)` yields a property's full value
+  as Notion property items. A page response holds at most 25 relation
+  references, people or inline mentions per property; this reads all of
+  them. A property that is not paginated yields one item.
+
+`iter_block_children`, `query_pages` and `iter_property_items` also exist as
+functions in `notion_sync.api` that take the target name first and return a
+generator with its own one-off session. The session opens when iteration
+starts and closes when the generator finishes; if you stop early, call the
+generator's `close()`. Calls made this way are not paced against each other.
+
+### Read sessions, retries and pacing
+
+A read session uses one client for all its reads. With
+`MAX_READ_ATTEMPTS` above `1`, a read that Notion did not apply (a 409, a 5xx,
+a timeout or a dropped connection) or that was rate-limited is sent again. The
+session waits for `Retry-After` when Notion sends one, in seconds or as an
+HTTP date, and otherwise backs off with full jitter, capped at 30 seconds. A
+blocked integration (`public_api_request_blocked`) and other errors are not
+retried. With `MIN_REQUEST_INTERVAL_SECONDS` set, the session leaves at least
+that long between two of its requests; Notion's documented average is three
+requests a second, so `0.35` keeps one session under it.
+
+A session is closed when its `with` block ends, including when the block
+raises; the exception is not suppressed, even if closing also fails (that
+failure is logged instead). Closing again does nothing, and a call
+on a closed session raises `NotionReaderClosedError`. A session is not safe to
+share between threads; give each thread its own.
+
+Writes are unchanged: inline writes are not retried, and the outbox has its
+own retries.
 
 ## The outbox
 
@@ -637,7 +708,8 @@ These names are public, and changes to them follow the policy below:
 | Import | Names |
 |---|---|
 | `notion_sync` | `NotionMapping`, `Out`, `In`, `register`, `unregister` |
-| `notion_sync.api` | `create_page`, `update_page`, `upsert_page`, `archive_page`, `get_page`, `enqueue_create`, `enqueue_update`, `enqueue_upsert`, `enqueue_archive` |
+| `notion_sync.api` | `create_page`, `update_page`, `upsert_page`, `archive_page`, `get_page`, `enqueue_create`, `enqueue_update`, `enqueue_upsert`, `enqueue_archive`, `reader`, `Reader`, `iter_block_children`, `iter_property_items`, `query_pages` |
+| `notion_sync.blocks` | `Block` |
 | `notion_sync.models` | `NotionSyncMixin`, `OutboxItem` (with `Operation` and `Status`), `WebhookEvent` (with `Status`) |
 | `notion_sync.files` | `NotionFile` |
 | `notion_sync.pages` | `Page` |

@@ -11,6 +11,7 @@ __all__ = [
     "NotionNotFoundError",
     "NotionPermissionError",
     "NotionRateLimitError",
+    "NotionReaderClosedError",
     "NotionRequestValidationError",
     "NotionRetryableError",
     "NotionSyncError",
@@ -69,6 +70,10 @@ class NotionAPIError(NotionSyncError):
         self.status = status
         self.code = code
         self.retry_after = retry_after
+
+
+class NotionReaderClosedError(NotionSyncError):
+    """A read session was used after it was closed."""
 
 
 class NotionRetryableError(NotionAPIError):
