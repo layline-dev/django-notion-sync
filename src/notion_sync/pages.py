@@ -7,14 +7,14 @@ callers invoke once their own bookkeeping is done.
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from django.db.models import Model
 
 from notion_sync.client import NotionClient
-from notion_sync.conf import Target
+from notion_sync.conf import Target, require_data_source
 from notion_sync.exceptions import NotionRequestValidationError, NotionValidationError
 from notion_sync.files import NotionFile, upload_file
 from notion_sync.schema import get_schema
@@ -43,6 +43,7 @@ class Page:
     in_trash: bool
     # The data source the page belongs to, or None if its parent is not one.
     data_source_id: str | None = None
+    raw_properties: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_notion(cls, raw: dict[str, Any]) -> "Page":
@@ -54,6 +55,7 @@ class Page:
             properties=from_notion(raw.get("properties") or {}),
             in_trash=bool(raw.get("in_trash", raw.get("archived", False))),
             data_source_id=(raw.get("parent") or {}).get("data_source_id"),
+            raw_properties=raw.get("properties") or {},
         )
 
 
@@ -143,6 +145,7 @@ def find_by_external_id(
             notion_type=prop.type,
         )
     response = client.query_data_source(
+        require_data_source(target),
         filter={"property": name, prop.type: {"equals": external_id}},
         sorts=[{"timestamp": "created_time", "direction": "ascending"}],
         page_size=2,

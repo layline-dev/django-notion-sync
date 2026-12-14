@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from notion_sync import pages
 from notion_sync.client import NotionClient
-from notion_sync.conf import get_settings, get_target
+from notion_sync.conf import get_settings, get_target, require_data_source
 from notion_sync.exceptions import (
     FATAL,
     UNCERTAIN,
@@ -78,6 +78,10 @@ def enqueue(operation, target, properties, *, page_id="", external_id=None):
             )
     if operation in (Operation.UPDATE, Operation.ARCHIVE) and not page_id:
         raise NotionValidationError(f"A queued {operation} needs a page ID.")
+    if operation in (Operation.CREATE, Operation.UPSERT, Operation.UPDATE):
+        # Writing properties needs the data source's schema. Fail at enqueue
+        # time, not when the row is sent. Archiving by page ID needs neither.
+        require_data_source(target)
     if operation == Operation.UPSERT and external_id is None:
         raise NotionValidationError("A queued upsert needs an external ID.")
     item = OutboxItem.objects.create(

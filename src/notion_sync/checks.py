@@ -56,6 +56,10 @@ def check_target(name: str, raw: object) -> list[CheckMessage]:
     messages: list[CheckMessage] = []
     if isinstance(raw, dict):
         unset = [key for key in REQUIRED_TARGET_KEYS if is_unset(raw.get(key))]
+        # DATA_SOURCE_ID is optional, but a key that is present and blank is
+        # an unset environment variable, as in 0.1.0.
+        if "DATA_SOURCE_ID" in raw and is_unset(raw["DATA_SOURCE_ID"]):
+            unset.append("DATA_SOURCE_ID")
         for key in unset:
             messages.append(
                 Warning(
@@ -82,7 +86,7 @@ def check_mappings(**kwargs: object) -> list[CheckMessage]:
     settings = valid_settings()
     if settings is None:
         return []
-    return [
+    messages: list[CheckMessage] = [
         Error(
             f"{type(mapping).__name__} uses target {mapping.target!r}, which is "
             "not in NOTION_SYNC['TARGETS'].",
@@ -94,6 +98,23 @@ def check_mappings(**kwargs: object) -> list[CheckMessage]:
         for mapping in registered()
         if mapping.target not in settings.targets
     ]
+    for mapping in registered():
+        raw = settings.targets.get(mapping.target)
+        # A present but empty value (None or blank) is an unset environment
+        # variable and is W001, as in 0.1.0; E005 is for a target configured
+        # without a data source at all.
+        if isinstance(raw, dict) and "DATA_SOURCE_ID" not in raw:
+            messages.append(
+                Error(
+                    f"{type(mapping).__name__} uses target {mapping.target!r}, "
+                    "which has no DATA_SOURCE_ID. Mappings need one.",
+                    hint="Add DATA_SOURCE_ID to the target, or map the model "
+                    "to a target that has one.",
+                    obj=mapping.model,
+                    id="notion_sync.E005",
+                )
+            )
+    return messages
 
 
 def check_dispatch(**kwargs: object) -> list[CheckMessage]:

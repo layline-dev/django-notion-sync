@@ -258,3 +258,35 @@ def test_a_mapped_model_syncs_updates_and_archives(
     ticket.delete()
     assert outbox.drain() == {"succeeded": 1}
     assert api.get_page(live_target, page_id).in_trash is True
+
+
+def test_a_read_session_reads_a_page_its_blocks_properties_and_query(
+    live_target, trash_after
+):
+    external_id = f"live-read-{uuid.uuid4()}"
+    created = api.create_page(
+        live_target, {"Name": "Live suite: read session"}, external_id=external_id
+    )
+    trash_after.append(created.id)
+    wait_until_queryable(live_target, external_id)
+
+    with api.reader(live_target) as session:
+        page = session.get_page(created.id)
+        blocks = list(session.iter_block_children(created.id))
+        title_id = page.raw_properties["Name"]["id"]
+        items = list(session.iter_property_items(created.id, title_id))
+        found = list(
+            session.query_pages(
+                filter={
+                    "property": "External ID",
+                    "rich_text": {"equals": external_id},
+                }
+            )
+        )
+
+    assert page.raw_properties["Name"]["type"] == "title"
+    assert blocks == []
+    assert "".join(item["title"]["plain_text"] for item in items) == (
+        "Live suite: read session"
+    )
+    assert [found_page.id for found_page in found] == [created.id]

@@ -94,6 +94,16 @@ class FakeNotion:
         router.post(url__regex=rf"{API}/file_uploads/(?P<upload>[^/]+)/complete$").mock(
             side_effect=self._handler(self._complete_upload)
         )
+        router.get(path__regex=r"^/v1/blocks/(?P<block>[^/]+)/children$").mock(
+            side_effect=self._handler(self._list_children)
+        )
+        router.get(
+            path__regex=r"^/v1/pages/(?P<page>[^/]+)/properties/(?P<prop>[^/]+)$"
+        ).mock(side_effect=self._handler(self._retrieve_property_item))
+        # Children per block or page ID, and full property values per
+        # (page ID, property ID): a list (paginated) or a single item.
+        self.children = {}
+        self.property_items = {}
 
     # --- Test controls ---
 
@@ -262,6 +272,46 @@ class FakeNotion:
                 "next_cursor": str(start + size) if more else None,
             },
         )
+
+    def add_block(self, parent_id, kind="paragraph", *, has_children=False):
+        """Append a child block to a page or block and return it."""
+        block = {
+            "object": "block",
+            "id": str(uuid.uuid4()),
+            "type": kind,
+            "has_children": has_children,
+            kind: {"rich_text": []},
+        }
+        self.children.setdefault(parent_id, []).append(block)
+        return block
+
+    @staticmethod
+    def _paginate(request, items):
+        start = int(request.url.params.get("start_cursor") or 0)
+        size = int(request.url.params.get("page_size") or 100)
+        chunk = items[start : start + size]
+        more = start + size < len(items)
+        return {
+            "object": "list",
+            "results": chunk,
+            "has_more": more,
+            "next_cursor": str(start + size) if more else None,
+        }
+
+    def _list_children(self, request, block):
+        return httpx.Response(
+            200, json=self._paginate(request, self.children.get(block, []))
+        )
+
+    def _retrieve_property_item(self, request, page, prop):
+        value = self.property_items.get((page, prop))
+        if value is None:
+            return error_response(404, "object_not_found")
+        if isinstance(value, dict):
+            return httpx.Response(200, json=value)
+        body = self._paginate(request, value)
+        body["property_item"] = {"id": prop, "type": "relation", "relation": {}}
+        return httpx.Response(200, json=body)
 
     def _create_upload(self, request):
         body = json.loads(request.content)

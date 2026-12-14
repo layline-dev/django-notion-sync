@@ -1,5 +1,6 @@
 """Reads and validates the NOTION_SYNC setting."""
 
+import math
 from dataclasses import dataclass, field
 
 from django.conf import settings as django_settings
@@ -12,6 +13,8 @@ DEFAULTS = {
     "NOTION_VERSION": NOTION_VERSION,
     "TIMEOUT_SECONDS": 30,
     "MAX_ATTEMPTS": 8,
+    "MAX_READ_ATTEMPTS": 1,
+    "MIN_REQUEST_INTERVAL_SECONDS": 0,
     "RETENTION_DAYS": 7,
     "SCHEMA_CACHE_SECONDS": 300,
     "SENDING_TIMEOUT_SECONDS": 600,
@@ -30,14 +33,20 @@ CHOICES = {
     "ON_NOTION_TRASH": ("nothing", "unlink", "delete"),
 }
 
-POSITIVE_INTEGERS = ("TIMEOUT_SECONDS", "MAX_ATTEMPTS", "SENDING_TIMEOUT_SECONDS")
+POSITIVE_INTEGERS = (
+    "TIMEOUT_SECONDS",
+    "MAX_ATTEMPTS",
+    "SENDING_TIMEOUT_SECONDS",
+    "MAX_READ_ATTEMPTS",
+)
 NON_NEGATIVE_INTEGERS = (
     "RETENTION_DAYS",
     "SCHEMA_CACHE_SECONDS",
     "RECONCILE_LOOKBACK_HOURS",
 )
+NON_NEGATIVE_NUMBERS = ("MIN_REQUEST_INTERVAL_SECONDS",)
 
-REQUIRED_TARGET_KEYS = ("TOKEN", "DATA_SOURCE_ID")
+REQUIRED_TARGET_KEYS = ("TOKEN",)
 TARGET_KEYS = {
     "TOKEN",
     "DATA_SOURCE_ID",
@@ -52,7 +61,7 @@ class Target:
 
     name: str
     token: str = field(repr=False)
-    data_source_id: str
+    data_source_id: str | None
     external_id_property: str | None = None
     webhook_verification_token: str | None = field(default=None, repr=False)
 
@@ -63,6 +72,8 @@ class Settings:
     notion_version: str
     timeout_seconds: int
     max_attempts: int
+    max_read_attempts: int
+    min_request_interval_seconds: float
     retention_days: int
     schema_cache_seconds: int
     sending_timeout_seconds: int
@@ -115,6 +126,17 @@ def get_settings():
             raise ImproperlyConfigured(
                 f"NOTION_SYNC[{key!r}] must be zero or a positive integer."
             )
+    for key in NON_NEGATIVE_NUMBERS:
+        value = merged[key]
+        if (
+            not isinstance(value, int | float)
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ImproperlyConfigured(
+                f"NOTION_SYNC[{key!r}] must be zero or a positive number."
+            )
     if not isinstance(merged["AUTO_SYNC"], bool):
         raise ImproperlyConfigured("NOTION_SYNC['AUTO_SYNC'] must be True or False.")
 
@@ -131,6 +153,20 @@ def get_target(target):
             f"NOTION_SYNC['TARGETS'] has no target named {target!r}."
         )
     return parse_target(target, targets[target])
+
+
+def require_data_source(target):
+    """The target's data source ID, or ImproperlyConfigured naming the target.
+
+    Reads by page ID work without one; creating, upserting, querying, the
+    outbox and mappings need it.
+    """
+    if not target.data_source_id:
+        raise ImproperlyConfigured(
+            f"NOTION_SYNC['TARGETS'][{target.name!r}] has no DATA_SOURCE_ID, "
+            "which this operation needs."
+        )
+    return target.data_source_id
 
 
 def parse_target(name, raw):
@@ -151,10 +187,15 @@ def parse_target(name, raw):
             raise ImproperlyConfigured(
                 f"{where}[{key!r}] must be a non-empty string or None."
             )
+    # Optional since 0.2.0. A blank value (usually an unset environment
+    # variable) means "not set", as it did in 0.1.0, where it was a warning.
+    data_source_id = raw.get("DATA_SOURCE_ID")
+    if data_source_id is not None and not isinstance(data_source_id, str):
+        raise ImproperlyConfigured(f"{where}['DATA_SOURCE_ID'] must be a string.")
     return Target(
         name=name,
         token=raw["TOKEN"],
-        data_source_id=raw["DATA_SOURCE_ID"],
+        data_source_id=(data_source_id or "").strip() or None,
         external_id_property=raw.get("EXTERNAL_ID_PROPERTY"),
         webhook_verification_token=raw.get("WEBHOOK_VERIFICATION_TOKEN"),
     )

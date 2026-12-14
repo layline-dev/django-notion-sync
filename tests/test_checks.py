@@ -101,6 +101,38 @@ def test_mappings_are_not_checked_when_the_setting_is_invalid(settings, register
     assert ids() == ["notion_sync.E001"]
 
 
+def test_a_target_without_a_data_source_is_valid(settings):
+    targets = {**NOTION_SYNC["TARGETS"], "pages": {"TOKEN": "t"}}
+    settings.NOTION_SYNC = {**NOTION_SYNC, "TARGETS": targets}
+
+    assert ids() == []
+
+
+def test_a_mapping_to_a_target_without_a_data_source_is_an_error(settings, register):
+    targets = {**NOTION_SYNC["TARGETS"], "pages": {"TOKEN": "t"}}
+    settings.NOTION_SYNC = {**NOTION_SYNC, "TARGETS": targets}
+    register(Unmapped, target="pages")
+
+    [message] = messages()
+
+    assert message.id == "notion_sync.E005"
+    assert message.obj is Unmapped
+    assert "'pages'" in message.msg
+    assert message.hint
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_a_mapped_target_with_an_unset_data_source_still_only_warns(
+    settings, register, value
+):
+    # 0.1.0 behaviour: an unset environment variable warns (W001), so a build
+    # without the variables still runs. It is not E005.
+    with_inbox(settings, {"TOKEN": INBOX_TOKEN, "DATA_SOURCE_ID": value})
+    register(Unmapped, target="inbox")
+
+    assert ids() == ["notion_sync.W001"]
+
+
 def test_celery_dispatch_without_celery_is_an_error(settings, monkeypatch):
     settings.NOTION_SYNC = {**NOTION_SYNC, "DISPATCH": "celery"}
     assert ids() == []
