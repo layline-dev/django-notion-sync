@@ -266,8 +266,12 @@ session waits for `Retry-After` when Notion sends one, in seconds or as an
 HTTP date, and otherwise backs off with full jitter, capped at 30 seconds. A
 blocked integration (`public_api_request_blocked`) and other errors are not
 retried. With `MIN_REQUEST_INTERVAL_SECONDS` set, the session leaves at least
-that long between two of its requests; Notion's documented average is three
-requests a second, so `0.35` keeps one session under it.
+that long between two of its requests. [Notion's limits](https://developers.notion.com/reference/request-limits)
+are 180 requests per minute per connection (an average of 3/s) on most plans,
+or 600 per minute (10/s) on Business and Enterprise. A separate per-workspace
+limit is shared across connections, and data source queries have their own
+limit of about 3/s per connection. `0.35` spaces this session's requests below
+that query rate, but does not account for other sessions or workspace traffic.
 
 A session is closed when its `with` block ends, including when the block
 raises; the exception is not suppressed, even if closing also fails (that
