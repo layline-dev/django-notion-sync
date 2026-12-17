@@ -6,7 +6,7 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.2.1] - Unreleased
+## [0.2.1] - 2026-12-17
 
 ### Fixed
 
@@ -113,6 +113,7 @@ First public release.
 - A documented public API and deprecation policy in the README. Each public
   module defines `__all__`.
 
-[Unreleased]: https://github.com/layline-dev/django-notion-sync/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/layline-dev/django-notion-sync/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/layline-dev/django-notion-sync/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/layline-dev/django-notion-sync/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/layline-dev/django-notion-sync/releases/tag/v0.1.0
