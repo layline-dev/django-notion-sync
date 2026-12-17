@@ -10,7 +10,11 @@ from django.db import connection, transaction
 from django.utils import timezone
 
 from notion_sync import outbox
-from notion_sync.exceptions import NotionAPIError, NotionValidationError
+from notion_sync.exceptions import (
+    NotionAPIError,
+    NotionFatalError,
+    NotionValidationError,
+)
 from notion_sync.models import OutboxItem
 from tests.fake_notion import error_response
 from tests.testapp.models import Note, Ticket
@@ -141,6 +145,45 @@ def test_a_failed_inline_sync_raises_and_links_nothing(notion):
     ticket.refresh_from_db()
     assert ticket.notion_page_id is None
     assert rows() == []  # Inline calls are not queued or retried.
+
+
+INCOMPLETE = {"type": "incomplete", "incomplete_reason": "query_result_limit_reached"}
+
+
+def incomplete(body):
+    return {**body, "request_status": INCOMPLETE}
+
+
+def test_an_incomplete_lookup_stops_an_inline_sync(notion, captured_signals):
+    ticket = Ticket.objects.create(title="A")
+    notion.change_next_list("/query", incomplete)
+
+    with pytest.raises(NotionFatalError):
+        ticket.sync_to_notion()
+
+    assert notion.count("POST", "/pages") == 0
+    assert notion.count("PATCH", "/pages/") == 0
+    ticket.refresh_from_db()
+    assert ticket.notion_page_id is None
+    assert rows() == []
+    assert captured_signals == []
+
+
+def test_an_incomplete_lookup_fails_a_queued_sync_without_retry(drain, notion):
+    ticket = Ticket.objects.create(title="A")
+    item = ticket.enqueue_notion_sync()
+    notion.change_next_list("/query", incomplete)
+
+    assert drain() == {"failed": 1}
+
+    item.refresh_from_db()
+    assert item.status == Status.FAILED
+    assert item.attempts == 1
+    assert notion.count("POST", "/pages") == 0
+    assert notion.count("PATCH", "/pages/") == 0
+    make_due(item)
+    assert drain() == {}
+    assert notion.count("POST", "/query") == 1
 
 
 def test_linking_does_not_save_the_record_or_queue_a_sync(notion, auto_sync):

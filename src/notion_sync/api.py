@@ -11,7 +11,7 @@ retries and pacing set by `MAX_READ_ATTEMPTS` and
 import logging
 import random
 import time
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Mapping
 from functools import partial
 from types import TracebackType
 from typing import Any
@@ -21,13 +21,13 @@ from notion_sync.blocks import Block
 from notion_sync.client import NotionClient
 from notion_sync.conf import Target, get_settings, get_target, require_data_source
 from notion_sync.exceptions import (
-    NotionAPIError,
     NotionReaderClosedError,
     NotionRetryableError,
     NotionValidationError,
 )
 from notion_sync.models import OutboxItem
 from notion_sync.pages import Page
+from notion_sync.pagination import check_list, check_request_status
 
 __all__ = [
     "Reader",
@@ -146,17 +146,6 @@ class Reader:
             finally:
                 self._last_request = _monotonic()
 
-    @staticmethod
-    def _next_cursor(response: dict[str, Any]) -> str | None:
-        if not response.get("has_more"):
-            return None
-        cursor = response.get("next_cursor")
-        if not isinstance(cursor, str) or not cursor:
-            raise NotionAPIError(
-                "Notion said there are more results but sent no next_cursor."
-            )
-        return cursor
-
     def get_page(self, page_id: str) -> Page:
         """Fetch a page, with its property values as plain Python."""
         return Page.from_notion(self._read(lambda: self._client.retrieve_page(page_id)))
@@ -176,6 +165,7 @@ class Reader:
         ):
             raise ValueError("page_size must be an integer from 1 to 100.")
         cursor: str | None = None
+        seen: set[str] = set()
         while True:
             response = self._read(
                 partial(
@@ -185,9 +175,9 @@ class Reader:
                     start_cursor=cursor,
                 )
             )
-            for raw in response.get("results", []):
+            results, cursor = check_list(response, seen)
+            for raw in results:
                 yield Block.from_notion(raw)
-            cursor = self._next_cursor(response)
             if cursor is None:
                 return
 
@@ -201,6 +191,7 @@ class Reader:
         is not paginated yields its single property item.
         """
         cursor: str | None = None
+        seen: set[str] = set()
         while True:
             response = self._read(
                 partial(
@@ -210,11 +201,20 @@ class Reader:
                     start_cursor=cursor,
                 )
             )
-            if response.get("object") != "list":
+            # Only the first response can be a single item, and only one that
+            # says it is a property item. Anything else, including a list that
+            # started earlier, must pass as a list.
+            if (
+                cursor is None
+                and isinstance(response, Mapping)
+                and response.get("object") == "property_item"
+            ):
+                if "request_status" in response:
+                    check_request_status(response["request_status"])
                 yield response
                 return
-            yield from response.get("results", [])
-            cursor = self._next_cursor(response)
+            results, cursor = check_list(response, seen)
+            yield from results
             if cursor is None:
                 return
 
@@ -231,6 +231,7 @@ class Reader:
         """
         source = data_source_id or require_data_source(self.target)
         cursor: str | None = None
+        seen: set[str] = set()
         while True:
             response = self._read(
                 partial(
@@ -241,10 +242,10 @@ class Reader:
                     start_cursor=cursor,
                 )
             )
-            for raw in response.get("results", []):
-                if raw.get("object") == "page":
+            results, cursor = check_list(response, seen)
+            for raw in results:
+                if raw["object"] == "page":
                     yield Page.from_notion(raw)
-            cursor = self._next_cursor(response)
             if cursor is None:
                 return
 

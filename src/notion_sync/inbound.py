@@ -26,8 +26,9 @@ from django.utils import timezone
 from notion_sync import pages
 from notion_sync.client import NotionClient
 from notion_sync.conf import get_settings, get_target, require_data_source
-from notion_sync.exceptions import NotionNotFoundError
+from notion_sync.exceptions import NotionFatalError, NotionNotFoundError
 from notion_sync.mapping import NotionMapping, registered
+from notion_sync.pagination import check_list
 from notion_sync.signals import page_changed, page_trashed, send_safely
 from notion_sync.sync import deleting_for_notion_trash
 from notion_sync.values import DateRange
@@ -344,6 +345,8 @@ def reconcile(target, *, since=None):
 
     Returns (pages read, records changed). Pages in the trash are not
     returned by Notion's query, so trashes reach Django only through webhooks.
+    A batch of results that is incomplete or cannot be read stops it with
+    `NotionFatalError`; the pages applied before it stay applied.
     """
     target = get_target(target)
     data_source_id = require_data_source(target)
@@ -359,21 +362,31 @@ def reconcile(target, *, since=None):
             "last_edited_time": {"on_or_after": since.isoformat()},
         }
     read = changed = 0
+    seen: set[str] = set()
     with NotionClient(target) as client:
         cursor = None
         while True:
             response = client.query_data_source(
                 data_source_id, **query, start_cursor=cursor
             )
-            for raw in response.get("results", []):
-                if raw.get("object") != "page":
+            try:
+                results, cursor = check_list(response, seen, NotionFatalError)
+            except NotionFatalError as error:
+                # Pages already applied stay applied; each apply commits on its
+                # own, and reading them again on the next run changes nothing.
+                raise NotionFatalError(
+                    f"Reconciliation of target {target.name!r} is partial: "
+                    f"{read} page(s) were applied before this and stay applied. "
+                    f"{error}"
+                ) from error
+            for raw in results:
+                if raw["object"] != "page":
                     continue
                 read += 1
                 changed += apply_page(
                     target, pages.Page.from_notion(raw), RECONCILE, client
                 )
-            cursor = response.get("next_cursor")
-            if not response.get("has_more") or not cursor:
+            if cursor is None:
                 break
     return read, changed
 

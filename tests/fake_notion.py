@@ -108,8 +108,18 @@ class FakeNotion:
         # them.
         self.issued_cursors = []
         self._cursors = {}
+        self._list_changes = []
 
     # --- Test controls ---
+
+    def change_next_list(self, path_part, change, *, after=0):
+        """Pass the next list response for a matching path through `change`.
+
+        `change` takes the body the fake would send and returns the body to
+        send instead. With `after`, that many matching list responses go out
+        unchanged first, so a later page of results can be made bad.
+        """
+        self._list_changes.append((path_part, change, after))
 
     def fail_next(self, method, path_part, result, *, apply=False, times=1):
         """Make the next matching request(s) fail.
@@ -263,9 +273,9 @@ class FakeNotion:
                 key=lambda page: _instant(page[sort["timestamp"]]),
                 reverse=sort.get("direction") == "descending",
             )
-        return httpx.Response(
-            200,
-            json=self._paginate(
+        return self._list_response(
+            request,
+            self._paginate(
                 request,
                 results,
                 start_cursor=body.get("start_cursor"),
@@ -311,9 +321,21 @@ class FakeNotion:
             "next_cursor": cursor,
         }
 
+    def _list_response(self, request, body):
+        for index, (part, change, after) in enumerate(self._list_changes):
+            if part not in request.url.path:
+                continue
+            if after:
+                self._list_changes[index] = (part, change, after - 1)
+            else:
+                del self._list_changes[index]
+                body = change(body)
+            break
+        return httpx.Response(200, json=body)
+
     def _list_children(self, request, block):
-        return httpx.Response(
-            200, json=self._paginate(request, self.children.get(block, []))
+        return self._list_response(
+            request, self._paginate(request, self.children.get(block, []))
         )
 
     def _retrieve_property_item(self, request, page, prop):
@@ -324,7 +346,7 @@ class FakeNotion:
             return httpx.Response(200, json=value)
         body = self._paginate(request, value)
         body["property_item"] = {"id": prop, "type": "relation", "relation": {}}
-        return httpx.Response(200, json=body)
+        return self._list_response(request, body)
 
     def _create_upload(self, request):
         body = json.loads(request.content)

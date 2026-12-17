@@ -473,6 +473,89 @@ def test_the_first_attempt_does_not_query(drain, notion):
     assert notion.count("POST", "/query") == 0
 
 
+# --- Incomplete external-ID lookups ---
+
+INCOMPLETE = {"type": "incomplete", "incomplete_reason": "query_result_limit_reached"}
+
+
+def incomplete(body):
+    return {**body, "request_status": INCOMPLETE}
+
+
+def assert_failed_once_and_parked(drain, notion, item, attempts):
+    """The row failed on its lookup, wrote nothing and is not sent again."""
+    item.refresh_from_db()
+    assert item.status == Status.FAILED
+    assert item.attempts == attempts
+    assert "order-17" in item.last_error
+    assert INBOX_TOKEN not in item.last_error
+    queries = notion.count("POST", "/query")
+    make_due(item)
+    assert drain() == {}
+    assert notion.count("POST", "/query") == queries
+
+
+def test_an_incomplete_lookup_fails_a_queued_upsert(drain, notion, captured_signals):
+    notion.add_page({"External ID": text("order-17")})
+    item = api.enqueue_upsert("inbox", "order-17", {"Name": "A"})
+    notion.change_next_list("/query", incomplete)
+
+    assert drain() == {"failed": 1}
+
+    assert notion.count("POST", "/pages") == 0
+    assert notion.count("PATCH", "/pages/") == 0
+    assert [name for name, _ in captured_signals] == ["sync_failed"]
+    assert_failed_once_and_parked(drain, notion, item, attempts=1)
+
+
+def test_an_incomplete_lookup_fails_a_queued_create_retry(drain, notion):
+    item = api.enqueue_create("inbox", {"Name": "A"}, external_id="order-17")
+    # A response lost after Notion created the page: the retry must look first.
+    notion.fail_next("POST", "/pages", httpx.ReadTimeout("slow"), apply=True)
+    assert drain() == {"pending": 1}
+    make_due(item)
+    notion.change_next_list("/query", incomplete)
+
+    assert drain() == {"failed": 1}
+
+    assert notion.count("POST", "/pages") == 1  # Only the first attempt.
+    assert len(notion.pages) == 1
+    assert_failed_once_and_parked(drain, notion, item, attempts=2)
+
+
+def test_an_empty_lookup_batch_with_more_results_fails_a_queued_create_retry(
+    drain, notion
+):
+    item = api.enqueue_create("inbox", {"Name": "A"}, external_id="order-17")
+    notion.fail_next("POST", "/pages", httpx.ReadTimeout("slow"))
+    drain()
+    make_due(item)
+    notion.change_next_list(
+        "/query", lambda body: {**body, "has_more": True, "next_cursor": "cur_more"}
+    )
+
+    assert drain() == {"failed": 1}
+
+    assert notion.count("POST", "/pages") == 1
+    assert notion.pages == {}
+    assert_failed_once_and_parked(drain, notion, item, attempts=2)
+
+
+def test_an_incomplete_lookup_fails_a_queued_archive(drain, notion):
+    page = notion.add_page({"External ID": text("order-17")})
+    # A deleted record whose page was never linked is archived by external ID.
+    item = OutboxItem.objects.create(
+        target="inbox", operation="archive", external_id="order-17", payload={}
+    )
+    notion.change_next_list("/query", incomplete)
+
+    assert drain() == {"failed": 1}
+
+    assert notion.count("PATCH", "/pages/") == 0
+    assert notion.pages[page["id"]]["in_trash"] is False
+    assert_failed_once_and_parked(drain, notion, item, attempts=1)
+
+
 @pytest.mark.parametrize(
     "failure",
     [httpx.ReadTimeout("slow"), error_response(502, "bad_gateway")],

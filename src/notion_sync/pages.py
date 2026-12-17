@@ -15,8 +15,13 @@ from django.db.models import Model
 
 from notion_sync.client import NotionClient
 from notion_sync.conf import Target, require_data_source
-from notion_sync.exceptions import NotionRequestValidationError, NotionValidationError
+from notion_sync.exceptions import (
+    NotionFatalError,
+    NotionRequestValidationError,
+    NotionValidationError,
+)
 from notion_sync.files import NotionFile, upload_file
+from notion_sync.pagination import check_list
 from notion_sync.schema import get_schema
 from notion_sync.signals import page_synced, send_safely
 from notion_sync.values import from_notion, to_notion
@@ -123,10 +128,19 @@ def send_properties(
         return send(to_notion(schema, properties, upload=upload))
 
 
+def _lookup_failed(external_id: str, reason: object) -> NotionFatalError:
+    return NotionFatalError(
+        f"Could not tell whether a page has external ID {external_id!r}: {reason}"
+    )
+
+
 def find_by_external_id(
     target: Target, client: NotionClient, external_id: str
 ) -> dict[str, Any] | None:
-    """The oldest live page whose external ID property equals `external_id`."""
+    """The oldest live page whose external ID property equals `external_id`.
+
+    Raises `NotionFatalError` unless Notion's answer is complete and readable.
+    """
     name = require_external_id_property(target)
     prop = get_schema(target, client).get(name)
     if prop is None or prop.type not in EXTERNAL_ID_TYPES:
@@ -150,8 +164,27 @@ def find_by_external_id(
         sorts=[{"timestamp": "created_time", "direction": "ascending"}],
         page_size=2,
     )
-    results = [row for row in response.get("results", []) if row["object"] == "page"]
-    if len(results) > 1 or (results and response.get("has_more")):
+    # None must mean a confirmed absence: callers may create a page or skip an
+    # archive on that basis. An unreliable answer is fatal, not retryable, so
+    # the outbox does not replay the operation automatically.
+    try:
+        results, _cursor = check_list(response, set(), NotionFatalError)
+    except NotionFatalError as error:
+        raise _lookup_failed(external_id, error) from error
+    if not results and response["has_more"]:
+        raise _lookup_failed(
+            external_id, "Notion sent no results but said there are more."
+        )
+    for row in results:
+        if (
+            row["object"] != "page"
+            or not isinstance(row.get("id"), str)
+            or not row["id"]
+        ):
+            raise _lookup_failed(
+                external_id, "Notion returned a match that is not a usable page."
+            )
+    if len(results) > 1 or (results and response["has_more"]):
         logger.warning(
             "Target %s has more than one page with external ID %r; using the oldest.",
             target.name,

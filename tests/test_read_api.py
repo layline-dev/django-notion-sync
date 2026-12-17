@@ -24,9 +24,10 @@ from notion_sync.exceptions import (
 from notion_sync.models import OutboxItem
 from notion_sync.pages import Page
 from tests.fake_notion import error_response
-from tests.settings import NOTION_SYNC
+from tests.settings import INBOX_TOKEN, NOTION_SYNC
 
 NO_MORE_BUT_MORE = {"object": "list", "results": [], "has_more": True}
+INCOMPLETE = {"type": "incomplete", "incomplete_reason": "query_result_limit_reached"}
 
 
 def title(content):
@@ -282,6 +283,75 @@ def test_a_single_property_item_is_yielded_once(notion):
         assert list(session.iter_property_items(page["id"], "num")) == [item]
 
 
+def test_a_single_property_item_with_a_complete_status_is_yielded(notion):
+    page = notion.add_page()
+    item = {
+        "object": "property_item",
+        "type": "number",
+        "number": 3,
+        "request_status": {"type": "complete"},
+    }
+    notion.property_items[(page["id"], "num")] = item
+
+    with api.reader("inbox") as session:
+        assert list(session.iter_property_items(page["id"], "num")) == [item]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"object": "error", "results": [], "has_more": False, "next_cursor": None},
+        {"results": [], "has_more": False, "request_status": INCOMPLETE},
+        {},
+        {"object": 5, "results": [], "has_more": False, "next_cursor": None},
+        {"object": "property_item", "type": "number", "number": 3}
+        | {"request_status": INCOMPLETE},
+        ["property_item"],
+        "property_item",
+    ],
+    ids=[
+        "error_object_with_list_fields",
+        "no_object_with_incomplete_status",
+        "empty_mapping",
+        "non_string_object",
+        "property_item_with_incomplete_status",
+        "json_list",
+        "json_string",
+    ],
+)
+def test_a_first_property_response_must_be_an_item_or_a_valid_list(notion, body):
+    notion.fail_next("GET", "/properties/", httpx.Response(200, json=body))
+
+    with api.reader("inbox") as session:
+        got, error = _read_until_error(lambda: session.iter_property_items("p1", "num"))
+
+    assert got == []
+    assert type(error) is NotionAPIError
+    assert notion.count("GET", "/properties/") == 1
+
+
+def test_a_property_item_after_pagination_began_is_rejected(notion):
+    page = notion.add_page()
+    notion.property_items[(page["id"], "rel")] = [
+        {"object": "property_item", "type": "relation", "relation": {"id": f"r{i}"}}
+        for i in range(150)
+    ]
+    _change_second_batch(
+        notion,
+        "/properties/rel",
+        lambda body, _: {"object": "property_item", "type": "number", "number": 3},
+    )
+
+    with api.reader("inbox") as session:
+        got, error = _read_until_error(
+            lambda: session.iter_property_items(page["id"], "rel")
+        )
+
+    assert len(got) == 100
+    assert type(error) is NotionAPIError
+    assert notion.count("GET", "/properties/rel") == 2
+
+
 @pytest.mark.parametrize("cursor", [None, ""])
 def test_property_items_more_without_a_cursor_is_an_error(notion, cursor):
     notion.fail_next(
@@ -427,6 +497,312 @@ def test_a_helper_iterator_closes_its_client_when_closed_early(notion, monkeypat
     blocks.close()
 
     assert closed == [True]
+
+
+# --- Incomplete and malformed lists -----------------------------------------
+
+
+def _drop(body, key):
+    return {name: value for name, value in body.items() if name != key}
+
+
+# Each takes the body the fake would send and the cursor the traversal's first
+# batch sent (None when changing the first batch), and returns a body Notion
+# could send that must not be taken as a complete batch.
+BAD_BATCHES = {
+    "incomplete_status": lambda body, _: {**body, "request_status": INCOMPLETE},
+    "unknown_status_type": lambda body, _: {
+        **body,
+        "request_status": {"type": "partial"},
+    },
+    "malformed_status": lambda body, _: {**body, "request_status": "complete"},
+    "null_status": lambda body, _: {**body, "request_status": None},
+    "status_without_type": lambda body, _: {**body, "request_status": {}},
+    "complete_with_incomplete_reason": lambda body, _: {
+        **body,
+        "request_status": {**INCOMPLETE, "type": "complete"},
+    },
+    "complete_with_empty_incomplete_reason": lambda body, _: {
+        **body,
+        "request_status": {"type": "complete", "incomplete_reason": ""},
+    },
+    "missing_results": lambda body, _: _drop(body, "results"),
+    "non_list_results": lambda body, _: {**body, "results": {"x": body["results"]}},
+    "missing_has_more": lambda body, _: _drop(body, "has_more"),
+    "non_bool_has_more": lambda body, _: {**body, "has_more": int(body["has_more"])},
+    "more_without_cursor": lambda body, _: {
+        **body,
+        "has_more": True,
+        "next_cursor": None,
+    },
+    "more_with_empty_cursor": lambda body, _: {
+        **body,
+        "has_more": True,
+        "next_cursor": "",
+    },
+    "repeated_cursor": lambda body, first_cursor: {
+        **body,
+        "has_more": True,
+        "next_cursor": first_cursor,
+    },
+    "terminal_cursor": lambda body, _: {
+        **body,
+        "has_more": False,
+        "next_cursor": "cur_stale",
+    },
+    "non_mapping_item": lambda body, _: {**body, "results": [*body["results"], "x"]},
+    "item_without_object": lambda body, _: {
+        **body,
+        "results": [*body["results"], {"id": "x"}],
+    },
+    "not_a_list": lambda body, _: {**body, "object": "error"},
+}
+
+KINDS = ["query", "blocks", "property_items"]
+
+
+def _long_listing(notion, kind):
+    """150 results, which the fake sends in two batches: 100, then 50.
+
+    Returns (method, path, read through a session, read through a helper).
+    """
+    page = notion.add_page()
+    if kind == "query":
+        for _ in range(149):
+            notion.add_page()
+        return (
+            "POST",
+            "/query",
+            lambda session: session.query_pages(),
+            lambda: api.query_pages("inbox"),
+        )
+    if kind == "blocks":
+        for _ in range(150):
+            notion.add_block(page["id"])
+        return (
+            "GET",
+            "/children",
+            lambda session: session.iter_block_children(page["id"]),
+            lambda: api.iter_block_children("inbox", page["id"]),
+        )
+    notion.property_items[(page["id"], "rel")] = [
+        {"object": "property_item", "type": "relation", "relation": {"id": f"r{i}"}}
+        for i in range(150)
+    ]
+    return (
+        "GET",
+        "/properties/rel",
+        lambda session: session.iter_property_items(page["id"], "rel"),
+        lambda: api.iter_property_items("inbox", page["id"], "rel"),
+    )
+
+
+def _change_first_batch(notion, path, name):
+    notion.change_next_list(path, lambda body: BAD_BATCHES[name](body, None))
+
+
+def _change_second_batch(notion, path, change):
+    """Send the first batch as is and pass the second through `change`.
+
+    `change` also gets the cursor the first batch sent, so a test never
+    depends on cursors the fake issued to anything else.
+    """
+    first = {}
+
+    def remember(body):
+        first["cursor"] = body["next_cursor"]
+        return body
+
+    notion.change_next_list(path, remember)
+    notion.change_next_list(path, lambda body: change(body, first["cursor"]))
+
+
+def _read_until_error(read):
+    """Collect what the iterator yields, and the error that ended it."""
+    got = []
+    with pytest.raises(NotionAPIError) as raised:
+        for item in read():
+            got.append(item)
+    return got, raised.value
+
+
+# A repeated cursor needs an earlier one.
+FIRST_BATCH_CASES = [
+    pytest.param(kind, name, id=f"{kind}-{name}")
+    for kind in KINDS
+    for name in BAD_BATCHES
+    if name != "repeated_cursor"
+]
+LATE_BATCH_CASES = [
+    pytest.param(kind, name, id=f"{kind}-{name}")
+    for kind in KINDS
+    for name in BAD_BATCHES
+]
+
+
+@pytest.mark.parametrize(("kind", "name"), FIRST_BATCH_CASES)
+def test_a_bad_first_batch_yields_nothing(notion, kind, name):
+    method, path, read, _helper = _long_listing(notion, kind)
+    _change_first_batch(notion, path, name)
+
+    with api.reader("inbox") as session:
+        got, error = _read_until_error(lambda: read(session))
+
+    assert got == []
+    assert type(error) is NotionAPIError
+    assert notion.count(method, path) == 1
+
+
+@pytest.mark.parametrize(("kind", "name"), LATE_BATCH_CASES)
+def test_a_bad_late_batch_yields_only_the_earlier_batches(notion, kind, name):
+    method, path, read, _helper = _long_listing(notion, kind)
+    _change_second_batch(notion, path, BAD_BATCHES[name])
+
+    with api.reader("inbox") as session:
+        got, error = _read_until_error(lambda: read(session))
+
+    # The error comes while iterating, after the first batch and before any
+    # result of the bad one.
+    assert len(got) == 100
+    assert type(error) is NotionAPIError
+    assert notion.count(method, path) == 2
+
+
+def test_a_cursor_cycle_is_caught_when_it_is_not_adjacent(notion):
+    page = notion.add_page()
+    for _ in range(6):
+        notion.add_block(page["id"])
+    cursors = []
+
+    def remember(body):
+        cursors.append(body["next_cursor"])
+        return body
+
+    notion.change_next_list("/children", remember)
+    notion.change_next_list("/children", remember)
+    # Cursors A, B, then A again.
+    notion.change_next_list(
+        "/children",
+        lambda body: {**body, "has_more": True, "next_cursor": cursors[0]},
+    )
+
+    with api.reader("inbox") as session:
+        got, error = _read_until_error(
+            lambda: session.iter_block_children(page["id"], page_size=2)
+        )
+
+    assert len(set(cursors)) == 2
+    assert len(got) == 4  # Two batches; the third contributes nothing.
+    assert type(error) is NotionAPIError
+    assert notion.count("GET", "/children") == 3
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda body: {**body, "has_more": False, "next_cursor": ""},
+        lambda body: {**body, "has_more": True, "next_cursor": 5},
+        lambda body: {**body, "results": [*body["results"], {"object": 5}]},
+    ],
+    ids=["terminal_empty_cursor", "non_string_cursor", "non_string_item_object"],
+)
+def test_a_query_rejects_other_malformed_batches(notion, change):
+    notion.add_page()
+    notion.change_next_list("/query", change)
+
+    with api.reader("inbox") as session:
+        got, error = _read_until_error(lambda: session.query_pages())
+
+    assert got == []
+    assert type(error) is NotionAPIError
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_absent_request_status_is_accepted(notion, kind):
+    _method, _path, read, _helper = _long_listing(notion, kind)
+
+    with api.reader("inbox") as session:
+        assert len(list(read(session))) == 150
+
+
+COMPLETE_STATUSES = [
+    pytest.param({"type": "complete"}, id="bare"),
+    pytest.param({"type": "complete", "incomplete_reason": None}, id="null_reason"),
+    pytest.param({"type": "complete", "incomplete_count": 0}, id="incomplete_count"),
+    pytest.param({"type": "complete", "extra_metadata": "future"}, id="extra_field"),
+]
+
+
+@pytest.mark.parametrize("status", COMPLETE_STATUSES)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_complete_request_status_is_accepted(notion, kind, status):
+    _method, path, read, _helper = _long_listing(notion, kind)
+    for _ in range(2):
+        notion.change_next_list(path, lambda body: {**body, "request_status": status})
+
+    with api.reader("inbox") as session:
+        assert len(list(read(session))) == 150
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_helper_rejects_a_bad_batch_and_closes_its_reader(notion, monkeypatch, kind):
+    closed = []
+    real_close = api.Reader.close
+
+    def counting_close(self):
+        closed.append(True)
+        real_close(self)
+
+    monkeypatch.setattr(api.Reader, "close", counting_close)
+    _method, path, _read, helper = _long_listing(notion, kind)
+    _change_second_batch(notion, path, BAD_BATCHES["incomplete_status"])
+
+    got, error = _read_until_error(helper)
+
+    assert len(got) == 100
+    assert type(error) is NotionAPIError
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_rejected_batch_is_not_retried(notion, settings, waits, kind):
+    with_settings(settings, MAX_READ_ATTEMPTS=3)
+    method, path, read, _helper = _long_listing(notion, kind)
+    _change_first_batch(notion, path, "incomplete_status")
+
+    with api.reader("inbox") as session:
+        _got, error = _read_until_error(lambda: read(session))
+
+    assert not isinstance(error, NotionRetryableError)
+    assert notion.count(method, path) == 1
+    assert waits == []
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        {"type": "incomplete", "incomplete_reason": "said-by-provider"},
+        {"type": "said-by-provider"},
+        {"type": "complete", "incomplete_reason": "said-by-provider"},
+    ],
+)
+def test_a_rejected_batch_names_no_token_or_provider_text(notion, status):
+    _method, path, read, _helper = _long_listing(notion, "query")
+    notion.change_next_list(
+        path,
+        lambda body: {
+            **body,
+            "request_status": {**status, "message": "Provider message text."},
+        },
+    )
+
+    with api.reader("inbox") as session:
+        _got, error = _read_until_error(lambda: read(session))
+
+    for text in (str(error), repr(error), *map(str, error.args)):
+        assert "said-by-provider" not in text
+        assert "Provider message text" not in text
+        assert INBOX_TOKEN not in text
 
 
 # --- Retries ------------------------------------------------------------------
