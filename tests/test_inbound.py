@@ -14,12 +14,14 @@ from django.utils import timezone
 from notion_sync import In, Out, inbound
 from notion_sync.client import NotionClient
 from notion_sync.conf import get_target
+from notion_sync.exceptions import NotionFatalError
 from notion_sync.models import OutboxItem
 from notion_sync.pages import Page
 from notion_sync.signals import page_changed
 from notion_sync.tasks import reconcile
 from notion_sync.values import DateRange
 from tests.fake_notion import error_response
+from tests.settings import INBOX_TOKEN
 from tests.testapp.models import Ticket, Unmapped
 
 pytestmark = pytest.mark.django_db
@@ -119,6 +121,107 @@ def test_reconcile_reads_every_page_of_results(notion, monkeypatch):
     assert set(Ticket.objects.values_list("status", flat=True)) == {"Done"}
 
 
+INCOMPLETE = {"type": "incomplete", "incomplete_reason": "query_result_limit_reached"}
+
+
+def incomplete(body):
+    return {**body, "request_status": INCOMPLETE}
+
+
+def five_tickets_edited_to_done(notion, monkeypatch):
+    """Five linked tickets whose pages say Done, read two per batch."""
+    monkeypatch.setattr(inbound, "QUERY_PAGE_SIZE", 2)
+    tickets = []
+    for minute in range(5):
+        ticket, page = linked_ticket(notion)
+        notion.edit(
+            page["id"],
+            {"Status": status("Done")},
+            edited=f"2026-11-22T11:0{minute}:00Z",
+        )
+        tickets.append(ticket)
+    return tickets
+
+
+def statuses(tickets):
+    return [Ticket.objects.get(pk=ticket.pk).status for ticket in tickets]
+
+
+# Each takes the body the fake would send and the cursor the first batch sent,
+# and returns a second batch that must stop reconcile instead of ending it.
+BAD_SECOND_BATCHES = {
+    "incomplete_status": lambda body, _: incomplete(body),
+    "repeated_cursor": lambda body, first_cursor: {
+        **body,
+        "has_more": True,
+        "next_cursor": first_cursor,
+    },
+    "more_without_cursor": lambda body, _: {
+        **body,
+        "has_more": True,
+        "next_cursor": None,
+    },
+    "missing_results": lambda body, _: {
+        key: value for key, value in body.items() if key != "results"
+    },
+}
+
+
+@pytest.mark.parametrize("name", list(BAD_SECOND_BATCHES))
+def test_reconcile_stops_at_a_bad_late_batch(notion, monkeypatch, changes, name):
+    tickets = five_tickets_edited_to_done(notion, monkeypatch)
+    first = {}
+
+    def remember(body):
+        first["cursor"] = body["next_cursor"]
+        return body
+
+    notion.change_next_list("/query", remember)
+    notion.change_next_list(
+        "/query", lambda body: BAD_SECOND_BATCHES[name](body, first["cursor"])
+    )
+
+    with pytest.raises(NotionFatalError, match=r"partial: 2 page\(s\) were applied"):
+        inbound.reconcile("inbox")
+
+    # The first batch stays applied; nothing of the bad batch or after it is.
+    assert statuses(tickets) == ["Done", "Done"] + ["Not started"] * 3
+    assert len(changes) == 2
+    assert len(queries(notion)) == 2
+
+
+def test_reconcile_stops_at_an_incomplete_first_batch(notion, monkeypatch):
+    tickets = five_tickets_edited_to_done(notion, monkeypatch)
+    notion.change_next_list("/query", incomplete)
+
+    with pytest.raises(NotionFatalError, match=r"partial: 0 page\(s\)"):
+        inbound.reconcile("inbox")
+
+    assert statuses(tickets) == ["Not started"] * 5
+
+
+def test_a_reconcile_failure_names_no_token_or_provider_text(notion):
+    notion.change_next_list(
+        "/query",
+        lambda body: {
+            **body,
+            "request_status": {
+                "type": "incomplete",
+                "incomplete_reason": "said-by-provider",
+                "message": "Provider message text.",
+            },
+        },
+    )
+
+    with pytest.raises(NotionFatalError) as raised:
+        inbound.reconcile("inbox")
+
+    for message in (str(raised.value), repr(raised.value)):
+        assert "said-by-provider" not in message
+        assert "Provider message text" not in message
+        assert INBOX_TOKEN not in message
+
+
 def test_reconcile_queues_no_outbound_sync(notion, settings):
     settings.NOTION_SYNC = {**settings.NOTION_SYNC, "AUTO_SYNC": True}
     ticket, page = linked_ticket(notion)
@@ -201,6 +304,28 @@ def test_the_reconcile_command_reports_a_failed_target(notion):
     assert "inbox" in err.getvalue()
 
 
+def test_the_reconcile_command_reports_an_incomplete_target(notion, monkeypatch):
+    monkeypatch.setattr(inbound, "QUERY_PAGE_SIZE", 1)
+    linked_ticket(notion)
+    linked_ticket(notion)
+    notion.change_next_list(
+        "/data_sources/ds-inbox/query",
+        incomplete,
+        after=1,
+    )
+    out, err = StringIO(), StringIO()
+
+    with pytest.raises(CommandError, match="1 target"):
+        call_command("notion_sync_reconcile", "--all", stdout=out, stderr=err)
+
+    assert err.getvalue().startswith("inbox: Reconciliation of target 'inbox'")
+    assert "partial: 1 page(s) were applied" in err.getvalue()
+    assert "plain" not in err.getvalue()
+    # The other target was still reconciled.
+    assert out.getvalue().startswith("plain:")
+    assert "inbox" not in out.getvalue()
+
+
 def test_the_reconcile_task(notion):
     ticket, page = linked_ticket(notion)
     notion.edit(
@@ -212,6 +337,13 @@ def test_the_reconcile_task(notion):
     }
     assert reconcile.apply().get() == {"inbox": [1, 0], "plain": [0, 0]}
     assert len(queries(notion)) == 3
+
+
+def test_the_reconcile_task_fails_on_an_incomplete_batch(notion):
+    notion.change_next_list("/query", incomplete)
+
+    with pytest.raises(NotionFatalError, match="partial"):
+        reconcile.apply(kwargs={"target": "inbox"}).get()
 
 
 # --- Values -----------------------------------------------------------------

@@ -7,6 +7,7 @@ from django.core.files.base import ContentFile
 
 from notion_sync import api, files
 from notion_sync.exceptions import (
+    NotionFatalError,
     NotionNotFoundError,
     NotionRequestValidationError,
     NotionValidationError,
@@ -206,6 +207,25 @@ def test_upsert_needs_a_text_external_id_property(notion):
         api.upsert_page("inbox", "order-17", {"Name": "A"})
 
     assert notion.count("POST", "/query") == 0
+
+
+@pytest.mark.parametrize("matched", [False, True], ids=["empty", "with_a_match"])
+def test_upsert_writes_nothing_after_an_incomplete_lookup(
+    notion, captured_signals, matched
+):
+    if matched:
+        notion.add_page({"Name": title("Old"), "External ID": text("order-17")})
+    notion.change_next_list(
+        "/query",
+        lambda body: {**body, "request_status": {"type": "incomplete"}},
+    )
+
+    with pytest.raises(NotionFatalError, match="order-17"):
+        api.upsert_page("inbox", "order-17", {"Name": "New"})
+
+    assert notion.count("POST", "/pages") == 0
+    assert notion.count("PATCH", "/pages/") == 0
+    assert captured_signals == []
 
 
 def test_archive_page_moves_it_to_the_trash(notion, captured_signals):

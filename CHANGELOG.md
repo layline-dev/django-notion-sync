@@ -6,6 +6,24 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - Unreleased
+
+### Fixed
+
+- Paginated reads now reject incomplete or malformed responses, including
+  queries that reach Notion's result limit and responses with missing,
+  repeated or inconsistent cursors. The reader raises `NotionAPIError` without
+  retrying the invalid batch. Results from earlier valid batches may already
+  have been yielded.
+- External ID lookups no longer treat an incomplete or malformed response as
+  proof that a page does not exist. Affected writes stop with
+  `NotionFatalError`, and queued operations are marked `failed` without an
+  automatic retry. When several pages match, the oldest still wins.
+- Reconciliation now stops on an incomplete or malformed batch, including when
+  Notion reports more results without a cursor. The error says how many pages
+  were already applied; those changes are kept. `notion_sync_reconcile` names
+  the failed target and exits with an error.
+
 ## [0.2.0] - 2026-12-13
 
 Additive. Settings, calls and check IDs valid in 0.1.0 keep working.

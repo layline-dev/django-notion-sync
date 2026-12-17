@@ -221,9 +221,12 @@ upserts of a brand-new ID in quick succession can create two pages.
 
 ## Reading page content
 
-Open a read session with `reader()` and read through it. Each call follows
-every cursor and returns everything; if Notion says there is more but sends no
-cursor, it raises `NotionAPIError` rather than return part of the results.
+Open a read session with `reader()` and read through it. The list readers
+follow every cursor and check each batch before yielding its results. If
+Notion reports an incomplete result, sends a malformed batch or gives
+inconsistent pagination information, the iterator raises `NotionAPIError`.
+Results from earlier, valid batches may already have been yielded, so treat a
+list as complete only once iteration has finished without an error.
 
 ```python
 from notion_sync.api import reader
