@@ -34,8 +34,16 @@ jobs:
             echo "::error::Tag $TAG does not match __version__ $version"
             exit 1
           fi
-          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no section for $version"
+          # The notes are the CHANGELOG section for this version. The heading
+          # is matched literally (index, not a regular expression), so the
+          # dots in the version match only dots.
+          awk -v v="$version" '
+            found && /^## \[/ { exit }
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for $version, or it is empty"
             exit 1
           fi
       - run: uv sync --locked
@@ -48,6 +56,11 @@ jobs:
         with:
           name: dist
           path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: notes.md
           if-no-files-found: error
 
   pypi:
@@ -78,17 +91,10 @@ jobs:
         with:
           name: dist
           path: dist/
-      - name: Release notes from the CHANGELOG
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=${TAG#v}
-          awk -v v="$version" '
-            $0 ~ "^## \\[" v "\\]" { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md > notes.md
-          test -s notes.md
+      # notes.md, extracted and checked in the build job, into the workspace.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
