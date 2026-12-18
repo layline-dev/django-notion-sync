@@ -65,6 +65,8 @@ class FakeNotion:
     def __init__(self, router):
         self.router = router
         self.schemas = {"ds-inbox": dict(SCHEMA), "ds-plain": dict(SCHEMA)}
+        # The data source `add_page` puts a page in unless told otherwise.
+        self.data_source = "ds-inbox"
         self.pages = {}
         self.uploads = {}
         self.requests = []
@@ -153,8 +155,9 @@ class FakeNotion:
         page["last_edited_time"] = edited or self.now
         return page
 
-    def add_page(self, properties=None, *, data_source="ds-inbox", page_id=None):
+    def add_page(self, properties=None, *, data_source=None, page_id=None):
         page_id = page_id or str(uuid.uuid4())
+        data_source = data_source or self.data_source
         self.pages[page_id] = {
             "object": "page",
             "id": page_id,

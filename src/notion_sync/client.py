@@ -1,8 +1,9 @@
 """The only module that imports the Notion SDK.
 
-It wraps the handful of endpoints the package uses and turns every SDK or
-transport error into one of the package's exceptions, classified as
-retryable, fatal or uncertain.
+It wraps the endpoints used by writes, external ID lookups and inbound sync,
+and turns every SDK or transport error into one of the package's exceptions,
+classified as retryable, fatal or uncertain. The read API reads through
+notion-core instead (see `reading`).
 """
 
 import logging
@@ -205,22 +206,6 @@ class NotionClient:
         if start_cursor is not None:
             body["start_cursor"] = start_cursor
         return self._call(self._sdk.data_sources.query, data_source_id, **body)
-
-    def list_block_children(self, block_id, *, page_size=None, start_cursor=None):
-        query = {}
-        if page_size is not None:
-            query["page_size"] = page_size
-        if start_cursor is not None:
-            query["start_cursor"] = start_cursor
-        return self._call(self._sdk.blocks.children.list, block_id, **query)
-
-    def retrieve_property_item(self, page_id, property_id, *, start_cursor=None):
-        query = {}
-        if start_cursor is not None:
-            query["start_cursor"] = start_cursor
-        return self._call(
-            self._sdk.pages.properties.retrieve, page_id, property_id, **query
-        )
 
     # A repeated upload only leaves an unattached file that Notion expires,
     # so upload requests are never "uncertain".

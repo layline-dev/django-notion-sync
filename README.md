@@ -20,6 +20,7 @@ content, icons or covers.
 | Databases tested | SQLite, PostgreSQL |
 | Notion API version | `2025-09-03` |
 | Notion SDK | [`notion-client`](https://pypi.org/project/notion-client/) 3.x |
+| Notion reader | [`notion-core`](https://pypi.org/project/notion-core/) 0.1, for [reads](#reading-page-content) |
 
 ## Install
 
@@ -90,8 +91,8 @@ Optional settings, with their defaults:
 | `NOTION_VERSION` | `"2025-09-03"` | The `Notion-Version` header sent with every request. |
 | `TIMEOUT_SECONDS` | `30` | Timeout for each request to Notion. |
 | `MAX_ATTEMPTS` | `8` | Attempts before a queued write is marked failed. |
-| `MAX_READ_ATTEMPTS` | `1` | Attempts per read made through a [read session](#read-sessions-retries-and-pacing). `1` means no retry. |
-| `MIN_REQUEST_INTERVAL_SECONDS` | `0` | Least time between two requests of one read session, in seconds; a number such as `0.35`. `0` turns pacing off. |
+| `MAX_READ_ATTEMPTS` | `1` | Attempts per read made through a [read session](#read-sessions-retries-and-pacing). `1` means no retry. Read when the session opens. |
+| `MIN_REQUEST_INTERVAL_SECONDS` | `0` | Least time between two requests of one read session, in seconds; a number such as `0.35`. `0` turns pacing off. Read when the session opens. |
 | `RETENTION_DAYS` | `7` | How long sent outbox rows and processed webhook events are kept before `notion_sync_prune` deletes them. |
 | `SCHEMA_CACHE_SECONDS` | `300` | How long a data source's schema stays in Django's cache. `0` turns the cache off. |
 | `SENDING_TIMEOUT_SECONDS` | `600` | After this long, a row still marked as sending is treated as interrupted. |
@@ -225,8 +226,24 @@ Open a read session with `reader()` and read through it. The list readers
 follow every cursor and check each batch before yielding its results. If
 Notion reports an incomplete result, sends a malformed batch or gives
 inconsistent pagination information, the iterator raises `NotionAPIError`.
+A batch is malformed if it holds a result of another type than the reader
+returns (blocks, property items or pages); a query skips data sources in its
+results.
 Results from earlier, valid batches may already have been yielded, so treat a
 list as complete only once iteration has finished without an error.
+
+Reads go through [notion-core](https://pypi.org/project/notion-core/), which
+checks arguments before sending anything. Object IDs are Notion IDs (32 hex
+digits, dashes optional). Property IDs must be passed exactly as Notion
+returns them, still percent-encoded; do not decode or re-encode them.
+Use a dict or `None` for `filter` and a list of dicts or `None` for `sorts`,
+as declared by the Django API. Their contents must be JSON-compatible (dicts,
+lists, tuples, strings, finite numbers, booleans and `None`); tuples are
+encoded as arrays. They are copied when the first batch is requested, so
+changing them after that does not change the query. A value it refuses, such
+as an ID that is not a Notion ID or a `filter` that is not JSON, raises
+`NotionFatalError` without a request being made. This includes placeholder
+IDs in test fixtures: use Notion-shaped IDs (a UUID, for example).
 
 ```python
 from notion_sync.api import reader
@@ -264,12 +281,24 @@ generator's `close()`. Calls made this way are not paced against each other.
 
 A read session uses one client for all its reads. With
 `MAX_READ_ATTEMPTS` above `1`, a read that Notion did not apply (a 409, a 5xx,
-a timeout or a dropped connection) or that was rate-limited is sent again. The
-session waits for `Retry-After` when Notion sends one, in seconds or as an
-HTTP date, and otherwise backs off with full jitter, capped at 30 seconds. A
-blocked integration (`public_api_request_blocked`) and other errors are not
-retried. With `MIN_REQUEST_INTERVAL_SECONDS` set, the session leaves at least
-that long between two of its requests. [Notion's limits](https://developers.notion.com/reference/request-limits)
+a timeout or a dropped connection) or that was rate-limited is sent again.
+When attempts remain, retryable reads honour `Retry-After` up to 30 seconds,
+in seconds or as an HTTP date, including on 409 and 5xx responses, and
+otherwise back off with full jitter, capped at 30 seconds. A longer wait
+stops automatic retries and raises `NotionRetryableError`
+(`NotionRateLimitError` for a 429 or 529). Catch `NotionRetryableError` and
+inspect `retry_after` before scheduling another attempt; `retry_after` can be
+`None` when the header is a number too large to represent. A blocked
+integration (`public_api_request_blocked`, as the error code or as
+`additional_data.rate_limit_reason`, at any status) raises `NotionFatalError`
+and is not retried. Local protocol errors, unsupported protocols and proxy
+errors are not retried either, nor are other errors; remote protocol errors
+are retryable. With `MIN_REQUEST_INTERVAL_SECONDS` set, the session
+leaves at least that long between two of its requests; a retry's wait counts
+toward that interval, so a retry waits for the longer of the two, not their
+sum. `MAX_READ_ATTEMPTS` and `MIN_REQUEST_INTERVAL_SECONDS` are read when a
+session opens: an open session keeps them, including across
+`override_settings`, so open a new one to pick up a change. [Notion's limits](https://developers.notion.com/reference/request-limits)
 are 180 requests per minute per connection (an average of 3/s) on most plans,
 or 600 per minute (10/s) on Business and Enterprise. A separate per-workspace
 limit is shared across connections, and data source queries have their own
@@ -278,9 +307,10 @@ that query rate, but does not account for other sessions or workspace traffic.
 
 A session is closed when its `with` block ends, including when the block
 raises; the exception is not suppressed, even if closing also fails (that
-failure is logged instead). Closing again does nothing, and a call
-on a closed session raises `NotionReaderClosedError`. A session is not safe to
-share between threads; give each thread its own.
+failure is logged instead). Closing again does nothing, and a call on a
+closed session, or the next step of an iterator it returned, raises
+`NotionReaderClosedError`. A session is not safe to share between threads;
+give each thread its own.
 
 Writes are unchanged: inline writes are not retried, and the outbox has its
 own retries.

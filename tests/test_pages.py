@@ -114,6 +114,11 @@ def test_an_incomplete_lookup_is_fatal(notion, matched):
         lambda body: {**body, "next_cursor": "cur_stale"},
         lambda body: {**body, "has_more": True, "next_cursor": None},
         lambda body: {**body, "request_status": {"type": "partial"}},
+        lambda body: {**body, "request_status": "complete"},
+        lambda body: {
+            **body,
+            "request_status": {"type": "complete", "incomplete_reason": "x"},
+        },
         lambda body: {**body, "object": "error"},
     ],
     ids=[
@@ -123,6 +128,8 @@ def test_an_incomplete_lookup_is_fatal(notion, matched):
         "terminal_cursor",
         "more_without_cursor",
         "unknown_status",
+        "unreadable_status",
+        "complete_with_incomplete_reason",
         "not_a_list",
     ],
 )

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 
 import httpx
+import notion_core
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 
@@ -29,29 +30,52 @@ from tests.settings import INBOX_TOKEN, NOTION_SYNC
 NO_MORE_BUT_MORE = {"object": "list", "results": [], "has_more": True}
 INCOMPLETE = {"type": "incomplete", "incomplete_reason": "query_result_limit_reached"}
 
+# Reads go through notion-core, which refuses object IDs that are not UUIDs
+# before sending anything. The read tests use UUIDs for the targets' data
+# sources and for IDs the fake does not know.
+INBOX_DS = "0d5f0c3e-6c39-4c1e-9a8e-3f4b2a1c0d01"
+PLAIN_DS = "0d5f0c3e-6c39-4c1e-9a8e-3f4b2a1c0d02"
+UNKNOWN_ID = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+READ_SYNC = {
+    **NOTION_SYNC,
+    "TARGETS": {
+        "inbox": {**NOTION_SYNC["TARGETS"]["inbox"], "DATA_SOURCE_ID": INBOX_DS},
+        "plain": {**NOTION_SYNC["TARGETS"]["plain"], "DATA_SOURCE_ID": PLAIN_DS},
+    },
+}
+
+
+@pytest.fixture(autouse=True)
+def _uuid_data_sources(settings):
+    settings.NOTION_SYNC = READ_SYNC
+
+
+@pytest.fixture
+def notion(notion):
+    notion.schemas[INBOX_DS] = notion.schemas["ds-inbox"]
+    notion.schemas[PLAIN_DS] = notion.schemas["ds-plain"]
+    notion.data_source = INBOX_DS
+    return notion
+
 
 def title(content):
     return {"title": [{"type": "text", "text": {"content": content}}]}
 
 
 @pytest.fixture
-def waits(monkeypatch):
+def waits(read_clock):
     """Record sleeps instead of sleeping; the clock stands still."""
-    slept = []
-    monkeypatch.setattr(api, "_sleep", slept.append)
-    monkeypatch.setattr(api, "_monotonic", lambda: 100.0)
-    monkeypatch.setattr(api, "_random", lambda: 0.5)
-    return slept
+    return read_clock.slept
 
 
 def with_settings(settings, **extra):
-    settings.NOTION_SYNC = {**NOTION_SYNC, **extra}
+    settings.NOTION_SYNC = {**READ_SYNC, **extra}
 
 
 def with_source_less_target(settings, **extra):
     target = {"TOKEN": "pages-token", "EXTERNAL_ID_PROPERTY": "External ID"}
-    targets = {**NOTION_SYNC["TARGETS"], "pages": target}
-    settings.NOTION_SYNC = {**NOTION_SYNC, "TARGETS": targets, **extra}
+    targets = {**READ_SYNC["TARGETS"], "pages": target}
+    settings.NOTION_SYNC = {**READ_SYNC, "TARGETS": targets, **extra}
 
 
 # --- Block and Page -----------------------------------------------------------
@@ -155,7 +179,7 @@ def test_a_helper_closed_early_keeps_its_generator_exit(notion, monkeypatch):
 
     blocks = api.iter_block_children("inbox", page["id"])
     next(blocks)
-    monkeypatch.setattr(api.NotionClient, "close", broken_close)
+    monkeypatch.setattr(notion_core.Reader, "close", broken_close)
 
     blocks.close()  # GeneratorExit is handled by close(); nothing escapes.
 
@@ -249,7 +273,7 @@ def test_blocks_more_without_a_cursor_is_an_error(notion, cursor):
     )
 
     with api.reader("inbox") as session, pytest.raises(NotionAPIError):
-        list(session.iter_block_children("p1"))
+        list(session.iter_block_children(UNKNOWN_ID))
 
 
 # --- Property items -----------------------------------------------------------
@@ -323,7 +347,9 @@ def test_a_first_property_response_must_be_an_item_or_a_valid_list(notion, body)
     notion.fail_next("GET", "/properties/", httpx.Response(200, json=body))
 
     with api.reader("inbox") as session:
-        got, error = _read_until_error(lambda: session.iter_property_items("p1", "num"))
+        got, error = _read_until_error(
+            lambda: session.iter_property_items(UNKNOWN_ID, "num")
+        )
 
     assert got == []
     assert type(error) is NotionAPIError
@@ -361,7 +387,7 @@ def test_property_items_more_without_a_cursor_is_an_error(notion, cursor):
     )
 
     with api.reader("inbox") as session, pytest.raises(NotionAPIError):
-        list(session.iter_property_items("p1", "rel"))
+        list(session.iter_property_items(UNKNOWN_ID, "rel"))
 
 
 # --- Queries ------------------------------------------------------------------
@@ -375,22 +401,22 @@ def test_query_reads_every_page(notion):
         found = list(session.query_pages())
 
     assert len(found) == 130
-    requests = notion.find("POST", "/data_sources/ds-inbox/query")
+    requests = notion.find("POST", f"/data_sources/{INBOX_DS}/query")
     sent = [json.loads(request.content).get("start_cursor") for request in requests]
     assert sent == [None, *notion.issued_cursors]
 
 
 def test_the_query_override_reaches_every_request(notion):
     for _ in range(130):
-        notion.add_page(data_source="ds-plain")
-    notion.add_page(data_source="ds-inbox")
+        notion.add_page(data_source=PLAIN_DS)
+    notion.add_page(data_source=INBOX_DS)
 
     with api.reader("inbox") as session:
-        found = list(session.query_pages(data_source_id="ds-plain"))
+        found = list(session.query_pages(data_source_id=PLAIN_DS))
 
     assert len(found) == 130
-    assert notion.count("POST", "/data_sources/ds-plain/query") == 2
-    assert notion.count("POST", "/data_sources/ds-inbox/query") == 0
+    assert notion.count("POST", f"/data_sources/{PLAIN_DS}/query") == 2
+    assert notion.count("POST", f"/data_sources/{INBOX_DS}/query") == 0
 
 
 def test_query_passes_filter_and_sorts(notion):
@@ -418,7 +444,7 @@ def test_query_more_without_a_cursor_is_an_error(notion, cursor):
         list(session.query_pages())
 
 
-def test_query_skips_results_that_are_not_pages(notion):
+def test_query_skips_data_sources_in_its_results(notion):
     raw = notion.add_page()
     notion.fail_next(
         "POST",
@@ -812,7 +838,7 @@ def test_reads_are_not_retried_by_default(notion, waits):
     notion.fail_next("GET", "/pages/", error_response(503, "service_unavailable"))
 
     with api.reader("inbox") as session, pytest.raises(NotionRetryableError):
-        session.get_page("p1")
+        session.get_page(UNKNOWN_ID)
 
     assert notion.count("GET", "/pages/") == 1
     assert waits == []
@@ -840,20 +866,20 @@ def test_retries_stop_at_max_read_attempts(notion, settings, waits):
     )
 
     with api.reader("inbox") as session, pytest.raises(NotionRetryableError):
-        session.get_page("p1")
+        session.get_page(UNKNOWN_ID)
 
     assert notion.count("GET", "/pages/") == 2
 
 
-def test_the_backoff_is_capped_at_30_seconds(notion, settings, waits, monkeypatch):
+def test_the_backoff_is_capped_at_30_seconds(notion, settings, waits, read_clock):
     with_settings(settings, MAX_READ_ATTEMPTS=8)
-    monkeypatch.setattr(api, "_random", lambda: 1.0)
+    read_clock.random = lambda: 1.0
     notion.fail_next(
         "GET", "/pages/", error_response(503, "service_unavailable"), times=8
     )
 
     with api.reader("inbox") as session, pytest.raises(NotionRetryableError):
-        session.get_page("p1")
+        session.get_page(UNKNOWN_ID)
 
     assert waits == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
 
@@ -891,7 +917,7 @@ def test_a_blocked_integration_is_never_retried(notion, settings, waits):
     )
 
     with api.reader("inbox") as session, pytest.raises(NotionFatalError):
-        session.get_page("p1")
+        session.get_page(UNKNOWN_ID)
 
     assert notion.count("GET", "/pages/") == 1
     assert waits == []
@@ -901,7 +927,7 @@ def test_a_missing_page_is_not_retried(notion, settings, waits):
     with_settings(settings, MAX_READ_ATTEMPTS=5)
 
     with api.reader("inbox") as session, pytest.raises(NotionNotFoundError):
-        session.get_page("missing")
+        session.get_page(UNKNOWN_ID)
 
     assert notion.count("GET", "/pages/") == 1
 
@@ -1039,10 +1065,10 @@ def test_reads_in_one_reader_are_paced(notion, settings, waits):
     assert waits == [0.35, 0.35]
 
 
-def test_pacing_counts_the_time_already_passed(notion, settings, waits, monkeypatch):
+def test_pacing_counts_the_time_already_passed(notion, settings, waits, read_clock):
     with_settings(settings, MIN_REQUEST_INTERVAL_SECONDS=1)
     clock = iter([10.0, 10.25, 11.0])
-    monkeypatch.setattr(api, "_monotonic", lambda: next(clock))
+    read_clock.monotonic = lambda: next(clock)
     raw = notion.add_page()
 
     with api.reader("inbox") as session:
@@ -1124,7 +1150,7 @@ def test_reads_by_id_work_without_a_data_source(notion, settings):
     with api.reader("pages") as session:
         assert session.get_page(raw["id"]).id == raw["id"]
         assert len(list(session.iter_block_children(raw["id"]))) == 1
-        assert len(list(session.query_pages(data_source_id="ds-inbox"))) == 1
+        assert len(list(session.query_pages(data_source_id=INBOX_DS))) == 1
 
 
 def test_a_query_without_any_data_source_names_the_target(notion, settings):

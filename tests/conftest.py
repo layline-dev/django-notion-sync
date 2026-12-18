@@ -1,3 +1,5 @@
+import dataclasses
+import importlib
 import os
 from collections import Counter
 from io import StringIO
@@ -73,6 +75,66 @@ def no_network():
     """Fail the test if anything is sent over HTTP."""
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
         yield router
+
+
+class ReadClock:
+    """The sleeps, clock and jitter of the notion-core readers a test opens.
+
+    The clock stands at `now` and the jitter is 0.5 unless a test changes
+    them. With `advancing` set, each sleep moves `now` forward by its length,
+    as a real sleep would; requests themselves take no time.
+    """
+
+    def __init__(self):
+        self.slept = []
+        self.now = 100.0
+        self.advancing = False
+        self.monotonic = lambda: self.now
+        self.random = lambda: 0.5
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        if self.advancing:
+            self.now += seconds
+
+
+def _core_runtime_seam():
+    """notion-core's private `_reader._runtime` seam and its default runtime.
+
+    Imported here rather than at collection, so that a notion-core release
+    that reorganises its internals fails only the tests using `read_clock`,
+    with a message saying why.
+    """
+    try:
+        _reader = importlib.import_module("notion_core._reader")
+        default = _reader._runtime()
+        dataclasses.replace(default, sleep=None, monotonic=None, random=None)
+    except (ImportError, AttributeError, TypeError) as error:
+        pytest.fail(
+            "notion-core's private test seam (notion_core._reader._runtime, a "
+            "dataclass with sleep, monotonic and random) is missing or changed; "
+            f"update the read_clock fixture in tests/conftest.py ({error!r})",
+            pytrace=False,
+        )
+    return _reader, default
+
+
+@pytest.fixture
+def read_clock(monkeypatch):
+    """Record read retries' and pacing's sleeps instead of sleeping.
+
+    Requests still go through respx; only the sleeps, clock and jitter change.
+    """
+    reader_module, default = _core_runtime_seam()
+    clock = ReadClock()
+    runtime = dataclasses.replace(
+        default,
+        sleep=clock.sleep,
+        monotonic=lambda: clock.monotonic(),
+        random=lambda: clock.random(),
+    )
+    monkeypatch.setattr(reader_module, "_runtime", lambda: runtime)
+    return clock
 
 
 @pytest.fixture
