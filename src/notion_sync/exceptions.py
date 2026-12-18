@@ -93,7 +93,13 @@ class NotionUncertainError(NotionAPIError):
 
 
 class NotionFatalError(NotionAPIError):
-    """Notion rejected the request and will reject it again."""
+    """The operation will fail again if repeated unchanged.
+
+    Notion rejected the request, or it was refused or failed locally before
+    or around sending: an invalid argument or setting, or a failure while
+    setting up or closing a client. Do not retry it automatically; fix the
+    cause first.
+    """
 
     outcome = FATAL
 
