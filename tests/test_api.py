@@ -246,6 +246,53 @@ def test_update_page(notion, captured_signals):
     assert captured_signals[0][1]["operation"] == "update"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"id": "private provider text"},
+        {},
+        {"id": None},
+        {"id": ""},
+        {"id": " \t"},
+        {"id": 42},
+        {"id": {}},
+        [],
+        {"id": "PAGE-1"},
+        {"id": "page1", "last_edited_time": "invalid"},
+    ],
+)
+def test_update_response_must_confirm_page(notion, captured_signals, body):
+    notion.add_page(page_id="page-1")
+    notion.fail_next("PATCH", "/pages/", httpx.Response(200, json=body), apply=True)
+
+    with pytest.raises(NotionUncertainError) as caught:
+        api.update_page("inbox", "page-1", {"Name": "New"})
+
+    assert str(caught.value) == (
+        "Page update may have succeeded, but the response did not confirm the page ID. "
+        "Verify in Notion before retrying."
+    )
+    assert notion.count("PATCH", "/pages/") == 1
+    assert captured_signals == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "returned"),
+    [
+        ("page-1", "page-1"),
+        ("abcdef01-2345-6789-abcd-ef0123456789", "ABCDEF0123456789ABCDEF0123456789"),
+        ("abcdef0123456789abcdef0123456789", "ABCDEF01-2345-6789-ABCD-EF0123456789"),
+    ],
+)
+def test_update_accepts_same_page(notion, captured_signals, requested, returned):
+    notion.add_page(page_id=requested)
+    response = httpx.Response(200, json={"id": returned})
+    notion.fail_next("PATCH", "/pages/", response, apply=True)
+
+    assert api.update_page("inbox", requested, {"Name": "New"}).id == returned
+    assert [name for name, _ in captured_signals] == ["page_synced"]
+
+
 def test_update_of_a_missing_page_is_not_found(notion):
     with pytest.raises(NotionNotFoundError):
         api.update_page("inbox", "missing", {"Name": "New"})

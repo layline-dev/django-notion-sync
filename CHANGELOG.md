@@ -8,6 +8,9 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- Property updates no longer report success when the response fails to confirm
+  the requested page ID. Inline calls raise `NotionUncertainError`, and the
+  outbox marks the row `needs_review` instead of retrying automatically.
 - A successful page creation response without a usable page ID now raises
   `NotionUncertainError`. The outbox parks the item as `needs_review` even
   with an external ID. Verify in Notion before retrying to avoid duplicates.

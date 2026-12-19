@@ -365,6 +365,13 @@ that ID. If the target has none, a create with an unknown outcome is marked
 `needs_review` and is not sent again; check the database, then delete the row
 or retry it from the admin.
 
+**Unconfirmed property updates.** A successful PATCH must return the requested
+page ID. UUIDs can differ in case or omit the dashes. If the ID is missing,
+malformed or different, the update may still have taken effect. Inline calls
+raise `NotionUncertainError`; the outbox marks the row `needs_review` without
+retrying. This includes upserts that update an existing page. No `page_synced`
+signal is sent. Check the page in Notion before retrying manually.
+
 Values in a queued write are checked against the Notion schema when the row is
 sent, not when it is queued.
 

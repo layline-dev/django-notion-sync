@@ -6,6 +6,7 @@ callers invoke once their own bookkeeping is done.
 """
 
 import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -20,6 +21,7 @@ from notion_sync.exceptions import (
     NotionRequestValidationError,
     NotionValidationError,
     _UncertainPageCreateError,
+    _UncertainPageUpdateError,
 )
 from notion_sync.files import NotionFile, upload_file
 from notion_sync.pagination import check_list
@@ -211,6 +213,15 @@ def create(
     return Page.from_notion(raw)
 
 
+def _page_id_key(value: str) -> str:
+    # Normalize only standard UUID spellings. Opaque IDs must match exactly.
+    if re.fullmatch(
+        r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value, re.I
+    ):
+        return value.replace("-", "").lower()
+    return value
+
+
 def update(
     target: Target, client: NotionClient, page_id: str, properties: dict[str, Any]
 ) -> Page:
@@ -220,6 +231,16 @@ def update(
         properties,
         lambda payload: client.update_page(page_id, properties=payload),
     )
+    returned_id = raw.get("id") if isinstance(raw, Mapping) else None
+    if (
+        not isinstance(returned_id, str)
+        or not returned_id.strip()
+        or _page_id_key(returned_id) != _page_id_key(page_id)
+    ):
+        raise _UncertainPageUpdateError(
+            "Page update may have succeeded, but the response did not confirm the "
+            "page ID. Verify in Notion before retrying."
+        )
     return Page.from_notion(raw)
 
 
