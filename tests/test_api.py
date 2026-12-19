@@ -1,6 +1,8 @@
+import json
 from datetime import UTC, date, datetime
 from io import BytesIO
 
+import httpx
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
@@ -10,6 +12,7 @@ from notion_sync.exceptions import (
     NotionFatalError,
     NotionNotFoundError,
     NotionRequestValidationError,
+    NotionUncertainError,
     NotionValidationError,
 )
 from notion_sync.files import NotionFile
@@ -25,7 +28,19 @@ def title(content):
     return {"title": [{"type": "text", "text": {"content": content}}]}
 
 
-def test_create_page_returns_plain_values(notion, captured_signals):
+@pytest.fixture
+def calls_at_sync(notion):
+    counts = []
+
+    def record(**kwargs):
+        counts.append(len(notion.router.calls))
+
+    page_synced.connect(record)
+    yield counts
+    page_synced.disconnect(record)
+
+
+def test_create_page_returns_plain_values(notion, captured_signals, calls_at_sync):
     page = api.create_page(
         "inbox",
         {
@@ -37,6 +52,9 @@ def test_create_page_returns_plain_values(notion, captured_signals):
         },
     )
 
+    assert calls_at_sync == [2]
+    assert notion.count("POST", "/pages") == 1
+    assert page.id == notion.router.calls.last.response.json()["id"]
     assert page.id in notion.pages
     assert page.url.startswith("https://www.notion.so/")
     assert page.last_edited_time == datetime(2026, 11, 22, 10, 0, tzinfo=UTC)
@@ -55,6 +73,37 @@ def test_create_page_returns_plain_values(notion, captured_signals):
     assert sent["page_id"] == page.id
     assert sent["page"] == page
     assert sent["item"] is None
+
+
+@pytest.mark.parametrize("external_id", [None, "order-17"])
+def test_create_read_timeout_after_dispatch(notion, captured_signals, external_id):
+    notion.fail_next("POST", "/pages", httpx.ReadTimeout("slow"), apply=True)
+
+    with pytest.raises(NotionUncertainError):
+        api.create_page("inbox", {"Name": "A"}, external_id=external_id)
+
+    assert len(notion.pages) == 1
+    assert notion.count("POST", "/pages") == 1
+    assert notion.count("POST", "/query") == 0
+    properties = notion.last_json("POST", "/pages")["properties"]
+    if external_id is None:
+        assert "External ID" not in properties
+    else:
+        assert properties["External ID"] == text(external_id)
+    assert captured_signals == []
+
+
+def test_create_response_without_an_id(notion, captured_signals):
+    response = httpx.Response(200, json={"object": "page"})
+    notion.fail_next("POST", "/pages", response, apply=True)
+
+    with pytest.raises(KeyError, match="^'id'$"):
+        api.create_page("inbox", {"Name": "A"})
+
+    assert len(notion.pages) == 1
+    assert notion.count("POST", "/pages") == 1
+    assert notion.count("POST", "/query") == 0
+    assert captured_signals == []
 
 
 def test_create_page_writes_the_external_id(notion):
@@ -126,13 +175,29 @@ def test_notions_validation_error_refreshes_the_schema_and_retries_once(notion):
     assert notion.count("GET", "/data_sources/") == 2
 
 
-def test_a_retyped_property_is_sent_correctly_after_the_refresh(notion):
+def test_a_retyped_property_is_sent_correctly_after_the_refresh(
+    notion, captured_signals, calls_at_sync
+):
     api.create_page("inbox", {"Name": "A"})
+    captured_signals.clear()
     notion.schemas["ds-inbox"]["Text"] = "title"
     notion.schemas["ds-inbox"]["Name"] = "rich_text"
 
     page = api.create_page("inbox", {"Name": "B", "Text": "T"})
 
+    rejected, refresh, retry = notion.router.calls[2:]
+    assert rejected.response.status_code == 400
+    assert rejected.response.json()["code"] == "validation_error"
+    assert json.loads(rejected.request.content)["properties"] == {
+        "Name": title("B"),
+        "Text": text("T"),
+    }
+    assert refresh.request.method == "GET"
+    assert refresh.request.url.path == "/v1/data_sources/ds-inbox"
+    assert retry.response.json()["id"] == page.id
+    assert calls_at_sync == [2, 5]
+    [(name, sent)] = captured_signals
+    assert (name, sent["page_id"]) == ("page_synced", page.id)
     assert notion.count("POST", "/pages") == 3
     assert notion.last_json("POST", "/pages")["properties"] == {
         "Name": text("B"),
