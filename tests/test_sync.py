@@ -566,6 +566,29 @@ def test_an_interrupted_sync_is_released_by_whether_it_could_duplicate(no_networ
 # --- Lost responses -----------------------------------------------------------
 
 
+def test_model_create_response_without_usable_id(drain, notion, captured_signals):
+    ticket = Ticket.objects.create(title="A")
+    item = ticket.enqueue_notion_sync()
+    notion.fail_next(
+        "POST", "/pages", httpx.Response(201, json={"id": " "}), apply=True
+    )
+
+    assert drain() == {"needs_review": 1}
+    item.refresh_from_db()
+    assert (item.status, item.attempts) == (Status.NEEDS_REVIEW, 1)
+    assert not item.result_page_id
+    make_due(item)
+    assert drain() == {}
+    assert len(notion.pages) == 1
+    assert notion.count("POST", "/pages") == 1
+    ticket.refresh_from_db()
+    assert not ticket.notion_page_id
+    assert ticket.notion_synced_at is None
+    [(name, sent)] = captured_signals
+    assert name == "sync_failed"
+    assert sent["item"] == item
+
+
 def test_a_lost_response_on_a_model_create_yields_one_page(drain, notion):
     ticket = Ticket.objects.create(title="A")
     ticket.enqueue_notion_sync()

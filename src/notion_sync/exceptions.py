@@ -92,6 +92,10 @@ class NotionUncertainError(NotionAPIError):
     outcome = UNCERTAIN
 
 
+class _UncertainPageCreateError(NotionUncertainError):
+    """A successful create response lacked a usable page ID. Never auto-retry."""
+
+
 class NotionFatalError(NotionAPIError):
     """The operation will fail again if repeated unchanged.
 

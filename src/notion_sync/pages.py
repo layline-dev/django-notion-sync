@@ -6,7 +6,7 @@ callers invoke once their own bookkeeping is done.
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -19,6 +19,7 @@ from notion_sync.exceptions import (
     NotionFatalError,
     NotionRequestValidationError,
     NotionValidationError,
+    _UncertainPageCreateError,
 )
 from notion_sync.files import NotionFile, upload_file
 from notion_sync.pagination import check_list
@@ -201,6 +202,12 @@ def create(
 ) -> Page:
     properties = with_external_id(target, properties, external_id)
     raw = send_properties(target, client, properties, client.create_page)
+    page_id = raw.get("id") if isinstance(raw, Mapping) else None
+    if not isinstance(page_id, str) or not page_id.strip():
+        raise _UncertainPageCreateError(
+            "Page creation may have succeeded, but the response had no usable page ID. "
+            "Verify in Notion before retrying."
+        )
     return Page.from_notion(raw)
 
 

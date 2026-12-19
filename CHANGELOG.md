@@ -6,6 +6,12 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A successful page creation response without a usable page ID now raises
+  `NotionUncertainError`. The outbox parks the item as `needs_review` even
+  with an external ID. Verify in Notion before retrying to avoid duplicates.
+
 ## [0.3.0] - 2026-12-18
 
 Reads now go through [notion-core](https://pypi.org/project/notion-core/),
