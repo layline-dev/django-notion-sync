@@ -23,6 +23,7 @@ from notion_sync.exceptions import (
     NotionAPIError,
     NotionValidationError,
     _UncertainPageCreateError,
+    _UncertainPageUpdateError,
 )
 from notion_sync.mapping import require_mapping
 from notion_sync.models import OutboxItem
@@ -356,7 +357,7 @@ def send(item):
         save_fields(item, status=Status.SKIPPED, locked_at=None, last_error=str(reason))
     except (NotionValidationError, ImproperlyConfigured) as error:
         park_item(item, Status.FAILED, error)
-    except _UncertainPageCreateError as error:
+    except (_UncertainPageCreateError, _UncertainPageUpdateError) as error:
         park_item(item, Status.NEEDS_REVIEW, error)
     except NotionAPIError as error:
         if error.outcome == FATAL:

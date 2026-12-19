@@ -96,6 +96,10 @@ class _UncertainPageCreateError(NotionUncertainError):
     """A successful create response lacked a usable page ID. Never auto-retry."""
 
 
+class _UncertainPageUpdateError(NotionUncertainError):
+    """A successful property update did not confirm the requested page ID."""
+
+
 class NotionFatalError(NotionAPIError):
     """The operation will fail again if repeated unchanged.
 
