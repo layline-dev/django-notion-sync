@@ -93,16 +93,35 @@ def test_create_read_timeout_after_dispatch(notion, captured_signals, external_i
     assert captured_signals == []
 
 
-def test_create_response_without_an_id(notion, captured_signals):
-    response = httpx.Response(200, json={"object": "page"})
-    notion.fail_next("POST", "/pages", response, apply=True)
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"object": "page", "message": "private provider text"},
+        {"id": None},
+        {"id": ""},
+        {"id": " \t"},
+        {"id": 42},
+        {"id": {"value": "private provider text"}},
+        ["private provider text"],
+    ],
+)
+@pytest.mark.parametrize("operation", ["create", "upsert"])
+def test_create_response_without_usable_id(notion, captured_signals, body, operation):
+    notion.fail_next("POST", "/pages", httpx.Response(200, json=body), apply=True)
 
-    with pytest.raises(KeyError, match="^'id'$"):
-        api.create_page("inbox", {"Name": "A"})
+    with pytest.raises(NotionUncertainError) as caught:
+        if operation == "create":
+            api.create_page("inbox", {"Name": "A"})
+        else:
+            api.upsert_page("inbox", "order-17", {"Name": "A"})
 
+    assert str(caught.value) == (
+        "Page creation may have succeeded, but the response had no usable page ID. "
+        "Verify in Notion before retrying."
+    )
     assert len(notion.pages) == 1
     assert notion.count("POST", "/pages") == 1
-    assert notion.count("POST", "/query") == 0
+    assert notion.count("POST", "/query") == (1 if operation == "upsert" else 0)
     assert captured_signals == []
 
 

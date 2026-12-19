@@ -445,18 +445,34 @@ def test_a_lost_response_on_create_yields_one_page(drain, notion, captured_signa
     assert (name, sent["page_id"]) == ("page_synced", page["id"])
 
 
-@pytest.mark.parametrize("target", ["plain", "inbox"])
-def test_a_create_response_without_an_id_fails_the_row(
-    drain, notion, captured_signals, target
+@pytest.mark.parametrize(
+    ("target", "external_id", "operation"),
+    [
+        ("plain", None, "create"),
+        ("inbox", None, "create"),
+        ("inbox", "order-17", "create"),
+        ("inbox", "order-17", "upsert"),
+    ],
+)
+def test_create_response_without_usable_id_needs_review(
+    drain, notion, captured_signals, caplog, target, external_id, operation
 ):
-    item = api.enqueue_create(target, {"Name": "A"})
-    response = httpx.Response(200, json={"object": "page"})
+    if operation == "upsert":
+        item = api.enqueue_upsert(target, external_id, {"Name": "A"})
+    else:
+        item = api.enqueue_create(target, {"Name": "A"}, external_id=external_id)
+    response = httpx.Response(200, json={"object": "page", "message": "private text"})
     notion.fail_next("POST", "/pages", response, apply=True)
 
-    assert drain() == {"failed": 1}
+    assert drain() == {"needs_review": 1}
     item.refresh_from_db()
-    assert (item.status, item.attempts) == (Status.FAILED, 1)
-    assert item.last_error == "Unexpected KeyError: 'id'"
+    assert (item.status, item.attempts) == (Status.NEEDS_REVIEW, 1)
+    assert item.locked_at is None
+    assert item.last_error == (
+        "Page creation may have succeeded, but the response had no usable page ID. "
+        "Verify in Notion before retrying."
+    )
+    assert "private text" not in caplog.text
     assert not item.result_page_id
     [(name, sent)] = captured_signals
     assert name == "sync_failed"
@@ -468,7 +484,10 @@ def test_a_create_response_without_an_id_fails_the_row(
     assert len(captured_signals) == 1
     assert len(notion.pages) == 1
     assert notion.count("POST", "/pages") == 1
-    assert notion.count("POST", "/query") == 0
+    assert notion.count("POST", "/query") == (1 if operation == "upsert" else 0)
+    if external_id:
+        properties = notion.last_json("POST", "/pages")["properties"]
+        assert properties["External ID"] == text(external_id)
 
 
 def test_a_lost_500_on_create_also_yields_one_page(drain, notion):
