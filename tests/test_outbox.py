@@ -490,6 +490,33 @@ def test_create_response_without_usable_id_needs_review(
         assert properties["External ID"] == text(external_id)
 
 
+@pytest.mark.parametrize("body", [{"id": "private text"}, {}, {"id": 42}, []])
+@pytest.mark.parametrize("operation", ["update", "upsert"])
+def test_unconfirmed_update_needs_review(
+    drain, notion, captured_signals, caplog, body, operation
+):
+    page = notion.add_page({"External ID": text("order-17")})
+    if operation == "upsert":
+        item = api.enqueue_upsert("inbox", "order-17", {"Number": 5})
+    else:
+        item = api.enqueue_update("inbox", page["id"], {"Number": 5})
+    notion.fail_next("PATCH", "/pages/", httpx.Response(200, json=body), apply=True)
+
+    assert drain() == {"needs_review": 1}
+    item.refresh_from_db()
+    assert (item.status, item.attempts) == (Status.NEEDS_REVIEW, 1)
+    assert item.locked_at is None
+    assert not item.result_page_id
+    assert "Verify in Notion before retrying." in item.last_error
+    assert "private text" not in item.last_error + caplog.text
+    make_due(item)
+    assert drain() == {}
+    assert drain() == {}
+    assert notion.count("PATCH", "/pages/") == 1
+    assert notion.count("POST", "/pages") == 0
+    assert [name for name, _ in captured_signals] == ["sync_failed"]
+
+
 def test_a_lost_500_on_create_also_yields_one_page(drain, notion):
     item = api.enqueue_create("inbox", {"Name": "A"}, external_id="order-17")
     notion.fail_next(
