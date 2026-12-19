@@ -425,18 +425,50 @@ def test_a_lost_response_on_create_yields_one_page(drain, notion, captured_signa
     notion.fail_next("POST", "/pages", httpx.ReadTimeout("slow"), apply=True)
 
     assert drain() == {"pending": 1}
+    item.refresh_from_db()
+    assert (item.status, item.attempts) == (Status.PENDING, 1)
     assert len(notion.pages) == 1
+    assert notion.count("POST", "/pages") == 1
+    assert notion.count("POST", "/query") == 0
+    assert captured_signals == []
 
     make_due(item)
     assert drain() == {"succeeded": 1}
 
     item.refresh_from_db()
     [page] = notion.pages.values()
-    assert item.status == Status.SUCCEEDED
+    assert (item.status, item.attempts) == (Status.SUCCEEDED, 2)
     assert item.result_page_id == page["id"]
     assert notion.count("POST", "/pages") == 1
     assert notion.count("POST", "/query") == 1
-    assert [name for name, _ in captured_signals] == ["page_synced"]
+    [(name, sent)] = captured_signals
+    assert (name, sent["page_id"]) == ("page_synced", page["id"])
+
+
+@pytest.mark.parametrize("target", ["plain", "inbox"])
+def test_a_create_response_without_an_id_fails_the_row(
+    drain, notion, captured_signals, target
+):
+    item = api.enqueue_create(target, {"Name": "A"})
+    response = httpx.Response(200, json={"object": "page"})
+    notion.fail_next("POST", "/pages", response, apply=True)
+
+    assert drain() == {"failed": 1}
+    item.refresh_from_db()
+    assert (item.status, item.attempts) == (Status.FAILED, 1)
+    assert item.last_error == "Unexpected KeyError: 'id'"
+    assert not item.result_page_id
+    [(name, sent)] = captured_signals
+    assert name == "sync_failed"
+    assert sent["item"] == item
+    assert sent["error"] == item.last_error
+
+    make_due(item)
+    assert drain() == {}
+    assert len(captured_signals) == 1
+    assert len(notion.pages) == 1
+    assert notion.count("POST", "/pages") == 1
+    assert notion.count("POST", "/query") == 0
 
 
 def test_a_lost_500_on_create_also_yields_one_page(drain, notion):
@@ -569,7 +601,7 @@ def test_without_an_external_id_an_uncertain_create_needs_review(
     assert drain() == {"needs_review": 1}
 
     item.refresh_from_db()
-    assert item.status == Status.NEEDS_REVIEW
+    assert (item.status, item.attempts) == (Status.NEEDS_REVIEW, 1)
     assert "may or may not exist" in item.last_error
     [(name, sent)] = captured_signals
     assert name == "sync_failed"
@@ -579,7 +611,9 @@ def test_without_an_external_id_an_uncertain_create_needs_review(
     make_due(item)
     assert drain() == {}
     assert notion.count("POST", "/pages") == 1
+    assert notion.count("POST", "/query") == 0
     assert len(notion.pages) == 1
+    assert len(captured_signals) == 1
 
 
 @pytest.mark.parametrize(
