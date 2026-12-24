@@ -33,7 +33,7 @@ classifiers = [
 dependencies = [
     "django>=5.2",
     "notion-client>=3.1,<4",
-    "notion-core>=0.1,<0.2",
+    "notion-core>=0.1,<0.3",
 ]
 
 [project.optional-dependencies]
